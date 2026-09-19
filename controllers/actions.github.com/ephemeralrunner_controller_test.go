@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"testing"
 	"time"
 
 	"github.com/actions/actions-runner-controller/apis/actions.github.com/v1alpha1"
@@ -20,6 +21,7 @@ import (
 	"github.com/actions/scaleset"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -417,6 +419,70 @@ var _ = Describe("EphemeralRunner", func() {
 				ephemeralRunnerTimeout,
 				ephemeralRunnerInterval,
 			).Should(BeTrue(), "Pod should be re-created after init container failure")
+		})
+
+		It("It should fail the runner when its image can never be pulled", func() {
+			pod := new(corev1.Pod)
+			Eventually(func() error {
+				return k8sClient.Get(ctx, client.ObjectKey{Name: ephemeralRunner.Name, Namespace: ephemeralRunner.Namespace}, pod)
+			}, ephemeralRunnerTimeout, ephemeralRunnerInterval).Should(Succeed(), "failed to get ephemeral runner pod")
+			oldPodUID := pod.UID
+
+			// A pod whose image reference is unusable stays Pending with the runner
+			// container waiting: it never terminates, so without handling this the
+			// runner would sit here forever holding a scale set slot.
+			pod.Status.Phase = corev1.PodPending
+			pod.Status.ContainerStatuses = []corev1.ContainerStatus{
+				{
+					Name:  v1alpha1.EphemeralRunnerContainerName,
+					Image: "ghcr.io/actions/actions-runner::bad",
+					State: corev1.ContainerState{
+						Waiting: &corev1.ContainerStateWaiting{
+							Reason:  "InvalidImageName",
+							Message: `couldn't parse image name "ghcr.io/actions/actions-runner::bad": invalid reference format`,
+						},
+					},
+				},
+			}
+			Expect(k8sClient.Status().Update(ctx, pod)).To(BeNil(), "failed to update pod status")
+
+			Eventually(
+				func() (int, error) {
+					updated := new(v1alpha1.EphemeralRunner)
+					if err := k8sClient.Get(ctx, client.ObjectKey{Name: ephemeralRunner.Name, Namespace: ephemeralRunner.Namespace}, updated); err != nil {
+						return 0, err
+					}
+					return len(updated.Status.Failures), nil
+				},
+				ephemeralRunnerTimeout,
+				ephemeralRunnerInterval,
+			).Should(BeNumerically(">=", 1), "the image error should be recorded as a runner failure")
+
+			// The pod is Pending, so pod.Status.Reason/Message are empty and the reason has to come off the
+			// container's waiting state; otherwise the runner reports a failure without saying what went wrong.
+			Eventually(
+				func() (string, error) {
+					updated := new(v1alpha1.EphemeralRunner)
+					if err := k8sClient.Get(ctx, client.ObjectKey{Name: ephemeralRunner.Name, Namespace: ephemeralRunner.Namespace}, updated); err != nil {
+						return "", err
+					}
+					return updated.Status.Reason, nil
+				},
+				ephemeralRunnerTimeout,
+				ephemeralRunnerInterval,
+			).Should(Equal("InvalidImageName"), "the runner status should name the image error")
+
+			Eventually(
+				func() (bool, error) {
+					newPod := new(corev1.Pod)
+					if err := k8sClient.Get(ctx, client.ObjectKey{Name: ephemeralRunner.Name, Namespace: ephemeralRunner.Namespace}, newPod); err != nil {
+						return false, err
+					}
+					return newPod.UID != oldPodUID, nil
+				},
+				ephemeralRunnerTimeout,
+				ephemeralRunnerInterval,
+			).Should(BeTrue(), "the pod should be re-created after an unrecoverable image error")
 		})
 
 		It("It should delete ephemeral runner when init container fails and job is assigned", func() {
@@ -2021,3 +2087,88 @@ var _ = Describe("EphemeralRunner", func() {
 		})
 	})
 })
+
+func TestImagePullFailure(t *testing.T) {
+	now := time.Now()
+	waiting := func(reason string) *corev1.ContainerStatus {
+		return &corev1.ContainerStatus{State: corev1.ContainerState{
+			Waiting: &corev1.ContainerStateWaiting{Reason: reason},
+		}}
+	}
+	podAged := func(age time.Duration) *corev1.Pod {
+		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			CreationTimestamp: metav1.NewTime(now.Add(-age)),
+		}}
+	}
+	initialized := func(pod *corev1.Pod, ago time.Duration) *corev1.Pod {
+		pod.Status.Conditions = []corev1.PodCondition{{
+			Type:               corev1.PodInitialized,
+			Status:             corev1.ConditionTrue,
+			LastTransitionTime: metav1.NewTime(now.Add(-ago)),
+		}}
+		return pod
+	}
+
+	for _, tt := range []struct {
+		name     string
+		cs       *corev1.ContainerStatus
+		pod      *corev1.Pod
+		want     string
+		wantWait time.Duration
+	}{
+		{"no container status", nil, podAged(time.Hour), "", 0},
+		{"running", &corev1.ContainerStatus{State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}, podAged(time.Hour), "", 0},
+		{"creating", waiting("ContainerCreating"), podAged(time.Hour), "", 0},
+		{"invalid name fails immediately", waiting("InvalidImageName"), podAged(time.Second), "InvalidImageName", 0},
+		{"never pull fails immediately", waiting("ErrImageNeverPull"), podAged(time.Second), "ErrImageNeverPull", 0},
+		{"backoff is given a grace period", waiting("ImagePullBackOff"), podAged(time.Minute), "ImagePullBackOff", imagePullGracePeriod - time.Minute},
+		{"backoff fails after the grace period", waiting("ImagePullBackOff"), podAged(imagePullGracePeriod + time.Minute), "ImagePullBackOff", 0},
+		{"pull error fails after the grace period", waiting("ErrImagePull"), podAged(imagePullGracePeriod + time.Minute), "ErrImagePull", 0},
+		{"slow initialization does not use up the grace period", waiting("ErrImagePull"), initialized(podAged(time.Hour), time.Minute), "ErrImagePull", imagePullGracePeriod - time.Minute},
+		{"grace period ends after initialization", waiting("ErrImagePull"), initialized(podAged(time.Hour), imagePullGracePeriod+time.Minute), "ErrImagePull", 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			reason, wait := imagePullFailure(tt.cs, tt.pod, now)
+			if reason != tt.want || wait != tt.wantWait {
+				t.Fatalf("imagePullFailure() = (%q, %v), want (%q, %v)", reason, wait, tt.want, tt.wantWait)
+			}
+		})
+	}
+}
+
+func TestRetryableImageErrorIsRecheckedWhenGracePeriodEnds(t *testing.T) {
+	f := newUnrecordedRunnerIDFixture(t, 0)
+	_, err := f.reconcileRunner()
+	require.NoError(t, err)
+
+	pod := f.pod()
+	pod.UID = "runner-pod-uid"
+	pod.CreationTimestamp = metav1.Now()
+	require.NoError(t, f.c.Update(t.Context(), pod))
+	pod.Status.Phase = corev1.PodPending
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+		Name:  v1alpha1.EphemeralRunnerContainerName,
+		State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}},
+	}}
+	pod.Status.Conditions = []corev1.PodCondition{{
+		Type:               corev1.PodInitialized,
+		Status:             corev1.ConditionTrue,
+		LastTransitionTime: metav1.Now(),
+	}}
+	require.NoError(t, f.c.Status().Update(t.Context(), pod))
+
+	result, err := f.reconcileRunner()
+	require.NoError(t, err)
+	require.Greater(t, result.RequeueAfter, imagePullGracePeriod-time.Minute)
+	require.LessOrEqual(t, result.RequeueAfter, imagePullGracePeriod)
+	require.Empty(t, f.runner().Status.Failures)
+
+	// The pod status does not change again; only the grace period runs out.
+	grace := imagePullGracePeriod
+	imagePullGracePeriod = 0
+	t.Cleanup(func() { imagePullGracePeriod = grace })
+	_, err = f.reconcileRunner()
+	require.NoError(t, err)
+	require.Len(t, f.runner().Status.Failures, 1)
+	require.Equal(t, "ImagePullBackOff", f.runner().Status.Reason)
+}
