@@ -38,22 +38,19 @@ type Config struct {
 }
 
 const (
-	defaultQPS        = 50
-	defaultBurst      = 100
-	defaultScaleQPS   = 10
-	defaultScaleBurst = 20
-	jobWorkerCount    = 10
-	jobQueueSize      = 100
+	defaultQPS     = 50
+	defaultBurst   = 100
+	jobWorkerCount = 10
+	jobQueueSize   = 100
 )
 
 // The Scaler's role is to process the messages it receives from the listener.
 // It then initiates Kubernetes API requests to carry out the necessary actions.
 type Scaler struct {
-	scaleClientset *kubernetes.Clientset
-	jobClientset   *kubernetes.Clientset
-	config         Config
-	targetRunners  int
-	patchSeq       int
+	clientset     *kubernetes.Clientset
+	config        Config
+	targetRunners int
+	patchSeq      int
 	// dirty is set when there are any events handled before the desired count is called.
 	dirty bool
 
@@ -99,26 +96,14 @@ func New(config Config, messageClient listener.Client, recorder metrics.Recorder
 		return nil, err
 	}
 
-	jobQPS, jobBurst := effectiveRateLimiterConfig(config.ScalerConfig, w.logger)
-	jobConf := rest.CopyConfig(conf)
-	jobConf.QPS = float32(jobQPS)
-	jobConf.Burst = jobBurst
-	jobClientset, err := kubernetes.NewForConfig(jobConf)
+	qps, burst := effectiveRateLimiterConfig(config.ScalerConfig, w.logger)
+	conf.QPS = float32(qps)
+	conf.Burst = burst
+	clientset, err := kubernetes.NewForConfig(conf)
 	if err != nil {
 		return nil, err
 	}
-
-	// Keep job patch traffic from consuming the scale patch's rate limit.
-	scaleConf := rest.CopyConfig(conf)
-	scaleConf.QPS = defaultScaleQPS
-	scaleConf.Burst = defaultScaleBurst
-	scaleClientset, err := kubernetes.NewForConfig(scaleConf)
-	if err != nil {
-		return nil, err
-	}
-
-	w.jobClientset = jobClientset
-	w.scaleClientset = scaleClientset
+	w.clientset = clientset
 
 	w.startJobWorkers()
 
@@ -336,7 +321,7 @@ func (w *Scaler) patchJobStarted(ctx context.Context, jobInfo *scaleset.JobStart
 	w.logger.Info("Updating ephemeral runner with merge patch", "json", string(mergePatch))
 
 	patchedStatus := &v1alpha1.EphemeralRunner{}
-	err = w.jobClientset.RESTClient().
+	err = w.clientset.RESTClient().
 		Patch(types.MergePatchType).
 		Prefix("apis", v1alpha1.GroupVersion.Group, v1alpha1.GroupVersion.Version).
 		Namespace(w.config.EphemeralRunnerSetNamespace).
@@ -402,7 +387,7 @@ func (w *Scaler) HandleDesiredRunnerCount(ctx context.Context, count int) (int, 
 	w.logger.Info("Preparing EphemeralRunnerSet update", "json", string(mergePatch))
 
 	patchedEphemeralRunnerSet := &v1alpha1.EphemeralRunnerSet{}
-	err = w.scaleClientset.RESTClient().
+	err = w.clientset.RESTClient().
 		Patch(types.MergePatchType).
 		Prefix("apis", v1alpha1.GroupVersion.Group, v1alpha1.GroupVersion.Version).
 		Namespace(w.config.EphemeralRunnerSetNamespace).

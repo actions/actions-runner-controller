@@ -18,19 +18,16 @@ import (
 	"k8s.io/client-go/rest"
 )
 
-func newAsyncScaler(t *testing.T, queueSize int, jobQPS float32, handler http.HandlerFunc) *Scaler {
+func newAsyncScaler(t *testing.T, queueSize int, handler http.HandlerFunc) *Scaler {
 	t.Helper()
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 
-	scaleClient, err := kubernetes.NewForConfig(&rest.Config{Host: server.URL, QPS: -1})
-	require.NoError(t, err)
-	jobClient, err := kubernetes.NewForConfig(&rest.Config{Host: server.URL, QPS: jobQPS, Burst: 1})
+	clientset, err := kubernetes.NewForConfig(&rest.Config{Host: server.URL, QPS: -1})
 	require.NoError(t, err)
 
 	w := &Scaler{
-		scaleClientset: scaleClient,
-		jobClientset:   jobClient,
+		clientset: clientset,
 		config: Config{
 			EphemeralRunnerSetNamespace: "default",
 			EphemeralRunnerSetName:      "set",
@@ -67,7 +64,7 @@ func TestScalePrioritizesScalingAndAcquisition(t *testing.T) {
 	started := make(chan struct{}, 1)
 	release := make(chan struct{})
 	releaseOnce := sync.OnceFunc(func() { close(release) })
-	w := newAsyncScaler(t, 2, 0.1, func(out http.ResponseWriter, r *http.Request) {
+	w := newAsyncScaler(t, 2, func(out http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.URL.Path, "/ephemeralrunnersets/") {
 			scales.Add(1)
 			writeJSON(out)
@@ -130,7 +127,7 @@ func TestScaleAppliesBackpressureWhenJobQueueIsFull(t *testing.T) {
 	started := make(chan struct{}, jobWorkerCount)
 	release := make(chan struct{})
 	releaseOnce := sync.OnceFunc(func() { close(release) })
-	w := newAsyncScaler(t, 1, -1, func(out http.ResponseWriter, r *http.Request) {
+	w := newAsyncScaler(t, 1, func(out http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.URL.Path, "/ephemeralrunnersets/") {
 			writeJSON(out)
 			return
@@ -203,7 +200,7 @@ func TestScaleAppliesBackpressureWhenJobQueueIsFull(t *testing.T) {
 
 func TestJobWorkersRetryBeforeDraining(t *testing.T) {
 	var attempts atomic.Int32
-	w := newAsyncScaler(t, 1, -1, func(out http.ResponseWriter, r *http.Request) {
+	w := newAsyncScaler(t, 1, func(out http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.URL.Path, "/ephemeralrunnersets/") {
 			writeJSON(out)
 			return
@@ -228,7 +225,7 @@ func TestCloseCancelsBlockedJobPatches(t *testing.T) {
 	started := make(chan struct{}, 1)
 	release := make(chan struct{})
 	releaseOnce := sync.OnceFunc(func() { close(release) })
-	w := newAsyncScaler(t, 1, -1, func(out http.ResponseWriter, r *http.Request) {
+	w := newAsyncScaler(t, 1, func(out http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.URL.Path, "/ephemeralrunnersets/") {
 			writeJSON(out)
 			return

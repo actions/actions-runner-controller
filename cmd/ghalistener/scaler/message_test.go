@@ -99,8 +99,8 @@ func TestScaleHandlesListenerMessages(t *testing.T) {
 			recorder := &messageRecorder{Recorder: metrics.Discard}
 			acquisitions := 0
 			w := &Scaler{
-				scaleClientset: clientset, jobClientset: clientset,
-				jobs: make(chan *scaleset.JobStarted, jobQueueSize), logger: discardLogger, recorder: recorder,
+				clientset: clientset,
+				jobs:      make(chan *scaleset.JobStarted, jobQueueSize), logger: discardLogger, recorder: recorder,
 				config: Config{
 					EphemeralRunnerSetNamespace: "default", EphemeralRunnerSetName: "set",
 					MinRunners: 2, MaxRunners: 10,
