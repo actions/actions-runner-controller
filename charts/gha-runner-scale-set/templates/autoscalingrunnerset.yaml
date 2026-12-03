@@ -107,12 +107,14 @@ spec:
     proxy: {{- toYaml .Values.keyVault.proxy | nindent 6 }}
     {{- end }}
     {{- if eq .Values.keyVault.type "azure_key_vault" }}
+    {{- if hasKey (.Values.keyVault.azureKeyVault | default dict) "secretKey" }}
+    {{- fail "keyVault.azureKeyVault.secretKey is not supported; use githubConfigSecret to select the vault secret" }}
+    {{- end }}
     azureKeyVault:
       url: {{ .Values.keyVault.azureKeyVault.url }}
       tenantId: {{ .Values.keyVault.azureKeyVault.tenantId }}
       clientId: {{ .Values.keyVault.azureKeyVault.clientId }}
       certificatePath: {{ .Values.keyVault.azureKeyVault.certificatePath }}
-      secretKey: {{ .Values.keyVault.azureKeyVault.secretKey }}
     {{- else }}
     {{- fail "Unsupported keyVault type: " .Values.keyVault.type }}
     {{- end }}
