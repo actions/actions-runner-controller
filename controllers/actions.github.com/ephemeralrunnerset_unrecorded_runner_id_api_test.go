@@ -78,14 +78,15 @@ var _ = Describe("Test EphemeralRunnerSet scale down of a runner without a recor
 			}},
 		}
 	}
-	scaleToZero := func() {
+	scaleTo := func(replicas, patchID int) {
 		current := new(v1alpha1.EphemeralRunnerSet)
 		ExpectWithOffset(1, k8sClient.Get(ctx, client.ObjectKeyFromObject(runnerSet), current)).To(Succeed())
 		updated := current.DeepCopy()
-		updated.Spec.Replicas = 0
-		updated.Spec.PatchID = 0
+		updated.Spec.Replicas = replicas
+		updated.Spec.PatchID = patchID
 		ExpectWithOffset(1, k8sClient.Patch(ctx, updated, client.MergeFrom(current))).To(Succeed())
 	}
+	scaleToZero := func() { scaleTo(0, 0) }
 	// The runner controller is left alone until the set has deleted the runner,
 	// because it would put back the registration finalizer that a scale down of a
 	// registered runner drops before deleting it.
@@ -237,6 +238,50 @@ var _ = Describe("Test EphemeralRunnerSet scale down of a runner without a recor
 		expectRunnerAndPodGone()
 		Expect(removedRunners()).To(Equal([]int64{registeredRunnerID}))
 	})
+
+	DescribeTable("retires the surplus runner after a job is cancelled above the minimum",
+		func(registered bool) {
+			// Scale up without finalizing the original runner. A different runner
+			// receives the job that remains assigned after the cancellation.
+			scaleTo(2, 2)
+			var busyKey types.NamespacedName
+			Eventually(func(g Gomega) {
+				var runners v1alpha1.EphemeralRunnerList
+				g.Expect(k8sClient.List(ctx, &runners, client.InNamespace(ns.Name))).To(Succeed())
+				g.Expect(runners.Items).To(HaveLen(2))
+				for _, runner := range runners.Items {
+					if runner.Name != runnerKey.Name {
+						busyKey = client.ObjectKeyFromObject(&runner)
+					}
+				}
+			}, ephemeralRunnerTimeout, ephemeralRunnerInterval).Should(Succeed())
+			busy := new(v1alpha1.EphemeralRunner)
+			Expect(k8sClient.Get(ctx, busyKey, busy)).To(Succeed())
+			busy.Status.Phase = v1alpha1.EphemeralRunnerPhaseRunning
+			busy.Status.JobID = "remaining-job"
+			Expect(k8sClient.Status().Update(ctx, busy)).To(Succeed())
+
+			if registered {
+				setPodStatus(runnerContainerState(corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}))
+				reconcileRunner()
+				runner, err := getRunner()
+				Expect(err).NotTo(HaveOccurred())
+				Expect(runner.Status.RunnerID).To(Equal(registeredRunnerID))
+			}
+			scaleTo(1, 3)
+
+			expectRunnerRetired()
+			expectRunnerAndPodGone()
+			Expect(removedRunners()).To(Equal([]int64{registeredRunnerID}))
+			Expect(k8sClient.Get(ctx, busyKey, busy)).To(Succeed())
+			Expect(busy.DeletionTimestamp.IsZero()).To(BeTrue(), "the runner with the remaining job was retired")
+			var runners v1alpha1.EphemeralRunnerList
+			Expect(k8sClient.List(ctx, &runners, client.InNamespace(ns.Name))).To(Succeed())
+			Expect(runners.Items).To(HaveLen(1), "the set should not replace the cancelled job's runner")
+		},
+		Entry("with an unscheduled pod", false),
+		Entry("with a registered idle runner", true),
+	)
 
 	It("keeps the pod of a busy runner that has not recorded its runner ID", func() {
 		// The container is running and the service says it is executing a job,
