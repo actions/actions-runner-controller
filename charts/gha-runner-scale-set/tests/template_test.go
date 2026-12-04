@@ -1490,6 +1490,45 @@ func TestTemplateRenderedAutoScalingRunnerSet_ErrorOnEmptyPredefinedSecret(t *te
 	assert.ErrorContains(t, err, "Values.githubConfigSecret is required for setting auth with GitHub server")
 }
 
+func TestTemplateRenderedAutoScalingRunnerSet_AzureKeyVaultWithoutCertificatePath(t *testing.T) {
+	t.Parallel()
+
+	helmChartPath, err := filepath.Abs("../../gha-runner-scale-set")
+	require.NoError(t, err)
+
+	releaseName := "test-runners"
+	namespaceName := "test-" + strings.ToLower(random.UniqueID())
+
+	options := &helm.Options{
+		Logger: logger.Discard,
+		SetValues: map[string]string{
+			"githubConfigUrl":                    "https://github.com/actions",
+			"githubConfigSecret":                 "vault-secret",
+			"controllerServiceAccount.name":      "arc",
+			"controllerServiceAccount.namespace": "arc-system",
+			"keyVault.type":                      "azure_key_vault",
+			"keyVault.azureKeyVault.url":         "https://myvault.vault.azure.net",
+			"keyVault.azureKeyVault.tenantId":    "tenant-123",
+			"keyVault.azureKeyVault.clientId":    "client-456",
+		},
+		KubectlOptions: k8s.NewKubectlOptions("", "", namespaceName),
+	}
+
+	output := helm.RenderTemplateContext(t, t.Context(), options, helmChartPath, releaseName, []string{"templates/autoscalingrunnerset.yaml"})
+	assert.NotContains(t, output, "certificatePath:")
+
+	var ars v1alpha1.AutoscalingRunnerSet
+	helm.UnmarshalK8SYaml(t, output, &ars)
+
+	require.NotNil(t, ars.Spec.VaultConfig)
+	assert.Equal(t, "azure_key_vault", string(ars.Spec.VaultConfig.Type))
+	require.NotNil(t, ars.Spec.VaultConfig.AzureKeyVault)
+	assert.Equal(t, "https://myvault.vault.azure.net", ars.Spec.VaultConfig.AzureKeyVault.URL)
+	assert.Equal(t, "tenant-123", ars.Spec.VaultConfig.AzureKeyVault.TenantID)
+	assert.Equal(t, "client-456", ars.Spec.VaultConfig.AzureKeyVault.ClientID)
+	assert.Empty(t, ars.Spec.VaultConfig.AzureKeyVault.CertificatePath)
+}
+
 func TestTemplateRenderedWithProxy(t *testing.T) {
 	t.Parallel()
 
