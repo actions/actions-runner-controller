@@ -111,7 +111,9 @@ spec:
       url: {{ .Values.keyVault.azureKeyVault.url }}
       tenantId: {{ .Values.keyVault.azureKeyVault.tenantId }}
       clientId: {{ .Values.keyVault.azureKeyVault.clientId }}
-      certificatePath: {{ .Values.keyVault.azureKeyVault.certificatePath }}
+      {{- with .Values.keyVault.azureKeyVault.certificatePath }}
+      certificatePath: {{ . }}
+      {{- end }}
       secretKey: {{ .Values.keyVault.azureKeyVault.secretKey }}
     {{- else }}
     {{- fail "Unsupported keyVault type: " .Values.keyVault.type }}

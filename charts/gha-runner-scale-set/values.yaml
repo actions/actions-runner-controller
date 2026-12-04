@@ -94,11 +94,12 @@ githubConfigSecret:
   # Available values: "azure_key_vault"
   # type: ""
   # Configuration related to azure key vault
-  # azure_key_vault:
+  # Empty certificatePath selects Azure workload identity; controller and listener pods and service accounts need the azure.workload.identity labels and annotations.
+  # azureKeyVault:
   #   url: ""
-  #   client_id: ""
-  #   tenant_id: ""
-  #   certificate_path: ""
+  #   clientId: ""
+  #   tenantId: ""
+  #   certificatePath: ""
     # proxy:
     #   http:
     #     url: http://proxy.com:1234
