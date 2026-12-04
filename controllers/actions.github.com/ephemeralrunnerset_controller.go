@@ -363,12 +363,10 @@ func (r *EphemeralRunnerSetReconciler) Reconcile(ctx context.Context, req ctrl.R
 				return ctrl.Result{}, err
 			}
 
-		case ephemeralRunnerSet.Spec.PatchID > 0 && total >= ephemeralRunnerSet.Spec.Replicas: // Handle scale down scenario.
-			// If ephemeral runner did not yet update the phase to succeeded, but the scale down
-			// request is issued, we should ignore the scale down request.
-			// Eventually, the ephemeral runner will be cleaned up on the next patch request, which happens
-			// on the next batch
-		case ephemeralRunnerSet.Spec.PatchID == 0 && total > ephemeralRunnerSet.Spec.Replicas:
+		case total > ephemeralRunnerSet.Spec.Replicas && (ephemeralRunnerSet.Spec.Replicas > 0 || ephemeralRunnerSet.Spec.PatchID == 0):
+			// A cancelled job above the minimum may have no finished runner
+			// to process. Keep the existing listener-confirmed scale-to-zero
+			// path; zero can arrive before completion has reached runner status.
 			count := total - ephemeralRunnerSet.Spec.Replicas
 			log.Info("Deleting ephemeral runners (scale down)", "count", count)
 			wait, err := r.deleteIdleEphemeralRunners(
@@ -1148,39 +1146,40 @@ func (r *EphemeralRunnerSetReconciler) deleteIdleEphemeralRunners(ctx context.Co
 	return requeueAfter, multierr.Combine(errs...)
 }
 
-func (r *EphemeralRunnerSetReconciler) deleteEphemeralRunnerWithActionsClient(ctx context.Context, ephemeralRunner *v1alpha1.EphemeralRunner, actionsClient multiclient.Client, log logr.Logger) (bool, error) {
-	if ephemeralRunner.Status.RunnerID < 0 {
-		return false, fmt.Errorf("invalid runner ID in status: %d", ephemeralRunner.Status.RunnerID)
-	}
-	if ephemeralRunner.Status.RunnerID == 0 {
-		// A zero is not a registration the service can be asked about, and the
-		// runner may already be registered and executing a job: the status
-		// records the runner ID only after the pod exists. Delete it with the
-		// registration finalizer kept, so finalizing resolves the real
-		// registration and asks the service before a live pod goes.
-		log.Info("Deleting ephemeral runner without a recorded runner ID", "name", ephemeralRunner.Name)
-		if err := r.Delete(ctx, ephemeralRunner); err != nil && !kerrors.IsNotFound(err) {
-			return false, err
-		}
-		return true, nil
-	}
-
-	// Dropping the finalizer below wakes the next reconcile, which can run before
-	// the cache has seen the deletion that follows it. Read past the cache so a
-	// runner already on its way out is not removed from the service again.
+func (r *EphemeralRunnerSetReconciler) deleteEphemeralRunnerWithActionsClient(ctx context.Context, candidate *v1alpha1.EphemeralRunner, actionsClient multiclient.Client, log logr.Logger) (bool, error) {
+	// Recheck on the live object before deleting against a stale cache snapshot:
+	// the runner may have picked up a job or already be on its way out.
 	reader := r.APIReader
 	if reader == nil {
 		reader = r.Client
 	}
-	var latest v1alpha1.EphemeralRunner
-	if err := reader.Get(ctx, client.ObjectKeyFromObject(ephemeralRunner), &latest); err != nil {
+	ephemeralRunner := new(v1alpha1.EphemeralRunner)
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(candidate), ephemeralRunner); err != nil {
 		if kerrors.IsNotFound(err) {
 			return true, nil
 		}
 		return false, fmt.Errorf("failed to get the latest ephemeral runner: %w", err)
 	}
-	if !latest.DeletionTimestamp.IsZero() {
+	if ephemeralRunner.UID != candidate.UID {
+		return true, nil
+	}
+	if !ephemeralRunner.DeletionTimestamp.IsZero() {
 		log.Info("Ephemeral runner is already being deleted, skipping its removal from the service", "name", ephemeralRunner.Name, "runnerId", ephemeralRunner.Status.RunnerID)
+		return true, nil
+	}
+	if ephemeralRunner.HasJob() && !ephemeralRunner.IsDone() {
+		return false, nil
+	}
+	switch {
+	case ephemeralRunner.Status.RunnerID < 0:
+		return false, fmt.Errorf("invalid runner ID in status: %d", ephemeralRunner.Status.RunnerID)
+	case ephemeralRunner.Status.RunnerID == 0:
+		// Keep the registration finalizer so it resolves the real registration
+		// and asks the service before a live pod goes.
+		log.Info("Deleting ephemeral runner without a recorded runner ID", "name", ephemeralRunner.Name)
+		if err := r.Delete(ctx, ephemeralRunner, client.Preconditions{ResourceVersion: &ephemeralRunner.ResourceVersion}); err != nil && !kerrors.IsNotFound(err) {
+			return false, err
+		}
 		return true, nil
 	}
 
@@ -1215,7 +1214,7 @@ func (r *EphemeralRunnerSetReconciler) deleteEphemeralRunnerWithActionsClient(ct
 	}
 
 	log.Info("Deleting ephemeral runner after removing from the service", "name", ephemeralRunner.Name, "runnerId", ephemeralRunner.Status.RunnerID)
-	if err := r.Delete(ctx, ephemeralRunner); err != nil && !kerrors.IsNotFound(err) {
+	if err := r.Delete(ctx, ephemeralRunner, client.Preconditions{UID: &ephemeralRunner.UID}); err != nil && !kerrors.IsNotFound(err) {
 		return false, err
 	}
 
