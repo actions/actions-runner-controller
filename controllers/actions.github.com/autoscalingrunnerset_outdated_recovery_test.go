@@ -92,6 +92,7 @@ func outdatedFixture(
 			ObservedGeneration: generation - 1,
 		},
 	}
+	autoscalingRunnerSet.Annotations[runnerScaleSetLabelsHashAnnotation] = runnerScaleSetLabelsHash(desiredRunnerScaleSetLabels(autoscalingRunnerSet))
 	ephemeralRunnerSet := &v1alpha1.EphemeralRunnerSet{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      name,

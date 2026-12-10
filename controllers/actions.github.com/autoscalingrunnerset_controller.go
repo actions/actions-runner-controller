@@ -225,6 +225,8 @@ func (r *AutoscalingRunnerSetReconciler) Reconcile(ctx context.Context, req ctrl
 		return r.updateRunnerScaleSetName(ctx, &autoscalingRunnerSet, log)
 	}
 
+	labels := desiredRunnerScaleSetLabels(&autoscalingRunnerSet)
+	labelsHash := runnerScaleSetLabelsHash(labels)
 	var ephemeralRunnerSet v1alpha1.EphemeralRunnerSet
 	err = r.Get(
 		ctx,
@@ -235,13 +237,10 @@ func (r *AutoscalingRunnerSetReconciler) Reconcile(ctx context.Context, req ctrl
 		&ephemeralRunnerSet,
 	)
 	switch {
-	case kerrors.IsNotFound(err):
-		log.Info("Creating ephemeral runner set")
-		return r.createEphemeralRunnerSet(ctx, &autoscalingRunnerSet, log)
-	case err != nil:
+	case err != nil && !kerrors.IsNotFound(err):
 		log.Error(err, "Failed to get ephemeral runner")
 		return ctrl.Result{}, err
-	case ephemeralRunnerSetOutdatedForAppliedRevision(&ephemeralRunnerSet) &&
+	case err == nil && ephemeralRunnerSetOutdatedForAppliedRevision(&ephemeralRunnerSet) &&
 		!r.runnerSpecChanged(&autoscalingRunnerSet, &ephemeralRunnerSet, log):
 		// The runners rejected the spec they were given, so the scale set has to
 		// stop acquiring jobs it cannot run. Record that in the phase first: it is
@@ -264,6 +263,11 @@ func (r *AutoscalingRunnerSetReconciler) Reconcile(ctx context.Context, req ctrl
 
 		return r.reconcileOutdated(ctx, &autoscalingRunnerSet, log)
 
+	case autoscalingRunnerSet.Annotations[runnerScaleSetLabelsHashAnnotation] != labelsHash:
+		return r.reconcileRunnerScaleSetLabels(ctx, &autoscalingRunnerSet, labels, labelsHash, log)
+	case kerrors.IsNotFound(err):
+		log.Info("Creating ephemeral runner set")
+		return r.createEphemeralRunnerSet(ctx, &autoscalingRunnerSet, log)
 	default:
 		desired, err := r.newEphemeralRunnerSet(&autoscalingRunnerSet)
 		if err != nil {
@@ -1014,13 +1018,12 @@ func (r *AutoscalingRunnerSetReconciler) createRunnerScaleSet(ctx context.Contex
 	original := autoscalingRunnerSet.DeepCopy()
 	logger.Info("Creating a new runner scale set")
 	actionsClient, err := r.GetActionsService(ctx, autoscalingRunnerSet)
-	if len(autoscalingRunnerSet.Spec.RunnerScaleSetName) == 0 {
-		autoscalingRunnerSet.Spec.RunnerScaleSetName = autoscalingRunnerSet.Name
-	}
 	if err != nil {
 		logger.Error(err, "Failed to initialize Actions service client for creating a new runner scale set", "error", err.Error())
 		return ctrl.Result{}, err
 	}
+	labels := desiredRunnerScaleSetLabels(autoscalingRunnerSet)
+	autoscalingRunnerSet.Spec.RunnerScaleSetName = labels[0].Name
 
 	runnerGroupID := 1
 	if len(autoscalingRunnerSet.Spec.RunnerGroup) > 0 {
@@ -1043,30 +1046,8 @@ func (r *AutoscalingRunnerSetReconciler) createRunnerScaleSet(ctx context.Contex
 		return ctrl.Result{}, err
 	}
 
-	if runnerScaleSet == nil {
-		labels := []scaleset.Label{
-			{
-				Name: autoscalingRunnerSet.Spec.RunnerScaleSetName,
-				Type: "System",
-			},
-		}
-
-		if labelCount := len(autoscalingRunnerSet.Spec.RunnerScaleSetLabels); labelCount > 0 {
-			unique := make(map[string]bool, labelCount+1)
-			unique[autoscalingRunnerSet.Spec.RunnerScaleSetName] = true
-
-			for _, label := range autoscalingRunnerSet.Spec.RunnerScaleSetLabels {
-				if _, exists := unique[label]; exists {
-					logger.Info("Duplicate label found. Skipping adding duplicate label to runner scale set", "label", label)
-					continue
-				}
-				labels = append(labels, scaleset.Label{
-					Name: label,
-					Type: "System",
-				})
-				unique[label] = true
-			}
-		}
+	created := runnerScaleSet == nil
+	if created {
 		runnerScaleSet, err = actionsClient.CreateRunnerScaleSet(
 			ctx,
 			&scaleset.RunnerScaleSet{
@@ -1099,6 +1080,7 @@ func (r *AutoscalingRunnerSetReconciler) createRunnerScaleSet(ctx context.Contex
 	autoscalingRunnerSet.Annotations[AnnotationKeyGitHubRunnerScaleSetName] = runnerScaleSet.Name
 	autoscalingRunnerSet.Annotations[runnerScaleSetIDAnnotationKey] = strconv.Itoa(runnerScaleSet.ID)
 	autoscalingRunnerSet.Annotations[AnnotationKeyGitHubRunnerGroupName] = runnerScaleSet.RunnerGroupName
+	recordRegisteredRunnerScaleSetLabels(autoscalingRunnerSet, runnerScaleSet, labels, created)
 	if err := applyGitHubURLLabels(autoscalingRunnerSet.Spec.GitHubConfigUrl, autoscalingRunnerSet.Labels); err != nil { // should never happen
 		logger.Error(err, "Failed to apply GitHub URL labels")
 		return ctrl.Result{}, err
@@ -1260,6 +1242,7 @@ func (r *AutoscalingRunnerSetReconciler) deleteRunnerScaleSet(ctx context.Contex
 func (r *AutoscalingRunnerSetReconciler) removeRunnerScaleSetIDAnnotation(ctx context.Context, autoscalingRunnerSet *v1alpha1.AutoscalingRunnerSet, runnerScaleSetID int, logger logr.Logger) error {
 	original := autoscalingRunnerSet.DeepCopy()
 	delete(autoscalingRunnerSet.Annotations, runnerScaleSetIDAnnotationKey)
+	delete(autoscalingRunnerSet.Annotations, runnerScaleSetLabelsHashAnnotation)
 
 	if err := r.Patch(ctx, autoscalingRunnerSet, client.MergeFrom(original)); err != nil {
 		logger.Error(err, "Failed to remove runner scale set ID annotation", "runnerScaleSetId", runnerScaleSetID)

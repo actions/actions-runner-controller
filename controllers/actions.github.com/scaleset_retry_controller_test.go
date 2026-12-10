@@ -179,7 +179,7 @@ func TestRunnerSetStopsBatchOnRateLimit(t *testing.T) {
 }
 
 func TestAutoscalingRunnerSetRequeuesRateLimit(t *testing.T) {
-	for _, operation := range []string{"lookup group", "lookup set", "create", "update group", "update name", "delete", "verify existing"} {
+	for _, operation := range []string{"lookup group", "lookup set", "create", "update group", "update name", "read labels", "update labels", "delete", "verify existing"} {
 		t.Run(operation, func(t *testing.T) {
 			limited := &scaleset.RateLimitError{RetryAfter: time.Minute}
 			set := &v1alpha1.AutoscalingRunnerSet{
@@ -214,11 +214,18 @@ func TestAutoscalingRunnerSetRequeuesRateLimit(t *testing.T) {
 				case "update name":
 					set.Spec.RunnerScaleSetName = "other"
 					options = append(options, scalefake.WithUpdateRunnerScaleSet(nil, limited))
+				case "read labels":
+					options = append(options, scalefake.WithGetRunnerScaleSetByID(nil, limited))
+				case "update labels":
+					set.Spec.RunnerScaleSetLabels = []string{"linux"}
+					options = append(options, scalefake.WithGetRunnerScaleSetByID(&scaleset.RunnerScaleSet{ID: 1}, nil),
+						scalefake.WithUpdateRunnerScaleSet(nil, limited))
 				case "delete":
 					now := metav1.Now()
 					set.DeletionTimestamp = &now
 					options = append(options, scalefake.WithDeleteRunnerScaleSet(limited))
 				case "verify existing":
+					set.Annotations[runnerScaleSetLabelsHashAnnotation] = runnerScaleSetLabelsHash(desiredRunnerScaleSetLabels(set))
 					options = append(options, scalefake.WithGetRunnerScaleSetByID(nil, limited))
 				}
 			}
