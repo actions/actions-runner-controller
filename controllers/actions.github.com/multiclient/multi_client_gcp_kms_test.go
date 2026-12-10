@@ -18,7 +18,7 @@ func kmsClientOptions(kmsKey string) *ClientForOptions {
 		AppConfig: appconfig.AppConfig{
 			AppID:             "1",
 			AppInstallationID: 2,
-			AppKMSKey:         kmsKey,
+			AppGCPKMSKey:      kmsKey,
 		},
 	}
 }

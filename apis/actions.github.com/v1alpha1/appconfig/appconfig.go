@@ -14,10 +14,10 @@ type AppConfig struct {
 	AppID             string `json:"github_app_id"`
 	AppInstallationID int64  `json:"github_app_installation_id"`
 	AppPrivateKey     string `json:"github_app_private_key"`
-	// AppKMSKey is a Cloud KMS CryptoKeyVersion resource name
+	// AppGCPKMSKey is a Google Cloud KMS CryptoKeyVersion resource name
 	// (projects/*/locations/*/keyRings/*/cryptoKeys/*/cryptoKeyVersions/*)
 	// that signs the app JWT in place of AppPrivateKey.
-	AppKMSKey string `json:"github_app_kms_key,omitempty"`
+	AppGCPKMSKey string `json:"github_app_gcp_kms_key,omitempty"`
 
 	Token string `json:"github_token"`
 }
@@ -35,7 +35,7 @@ func (c *AppConfig) tidy() *AppConfig {
 		AppID:             c.AppID,
 		AppInstallationID: c.AppInstallationID,
 		AppPrivateKey:     c.AppPrivateKey,
-		AppKMSKey:         c.AppKMSKey,
+		AppGCPKMSKey:      c.AppGCPKMSKey,
 	}
 }
 
@@ -43,11 +43,11 @@ func (c *AppConfig) Validate() error {
 	if c == nil {
 		return fmt.Errorf("missing app config")
 	}
-	if len(c.AppPrivateKey) > 0 && len(c.AppKMSKey) > 0 {
-		return fmt.Errorf("both github_app_private_key and github_app_kms_key provided. should only provide one")
+	if len(c.AppPrivateKey) > 0 && len(c.AppGCPKMSKey) > 0 {
+		return fmt.Errorf("both github_app_private_key and github_app_gcp_kms_key provided. should only provide one")
 	}
-	if len(c.AppKMSKey) > 0 && !kmsKeyVersionPattern.MatchString(c.AppKMSKey) {
-		return fmt.Errorf("github_app_kms_key %q is not a Cloud KMS CryptoKeyVersion resource name", c.AppKMSKey)
+	if len(c.AppGCPKMSKey) > 0 && !kmsKeyVersionPattern.MatchString(c.AppGCPKMSKey) {
+		return fmt.Errorf("github_app_gcp_kms_key %q is not a Google Cloud KMS CryptoKeyVersion resource name", c.AppGCPKMSKey)
 	}
 	hasToken := len(c.Token) > 0
 	hasGitHubAppAuth := c.hasGitHubAppAuth()
@@ -62,7 +62,7 @@ func (c *AppConfig) Validate() error {
 }
 
 func (c *AppConfig) hasGitHubAppAuth() bool {
-	return len(c.AppID) > 0 && c.AppInstallationID > 0 && (len(c.AppPrivateKey) > 0 || len(c.AppKMSKey) > 0)
+	return len(c.AppID) > 0 && c.AppInstallationID > 0 && (len(c.AppPrivateKey) > 0 || len(c.AppGCPKMSKey) > 0)
 }
 
 func FromSecret(secret *corev1.Secret) (*AppConfig, error) {
@@ -80,7 +80,7 @@ func FromSecret(secret *corev1.Secret) (*AppConfig, error) {
 		AppID:             string(secret.Data["github_app_id"]),
 		AppInstallationID: appInstallationID,
 		AppPrivateKey:     string(secret.Data["github_app_private_key"]),
-		AppKMSKey:         string(secret.Data["github_app_kms_key"]),
+		AppGCPKMSKey:      string(secret.Data["github_app_gcp_kms_key"]),
 	}
 
 	if err := cfg.Validate(); err != nil {

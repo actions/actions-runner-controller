@@ -178,21 +178,21 @@ func (c *Config) ActionsClient(logger *slog.Logger, clientOptions ...scaleset.HT
 
 	var client *scaleset.Client
 	switch {
-	case c.Token == "" && c.AppConfig.AppKMSKey != "":
+	case c.Token == "" && c.AppConfig.AppGCPKMSKey != "":
 		c, err := scaleset.NewClientWithJWTProvider(
 			scaleset.ClientWithJWTProviderConfig{
 				GitHubConfigURL: c.ConfigureURL,
 				InstallationID:  c.AppConfig.AppInstallationID,
 				SystemInfo:      systemInfo,
 			},
-			&actions.KMSJWTProvider{
+			&actions.GCPKMSJWTProvider{
 				ClientID:   c.AppConfig.AppID,
-				KeyVersion: c.AppConfig.AppKMSKey,
+				KeyVersion: c.AppConfig.AppGCPKMSKey,
 			},
 			options...,
 		)
 		if err != nil {
-			return nil, fmt.Errorf("failed to instantiate client with GitHub App auth signed by Cloud KMS: %w", err)
+			return nil, fmt.Errorf("failed to instantiate client with GitHub App auth signed by Google Cloud KMS: %w", err)
 		}
 		client = c
 	case c.Token == "":

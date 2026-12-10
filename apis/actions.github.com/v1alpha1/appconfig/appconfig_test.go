@@ -35,17 +35,17 @@ func TestAppConfigValidate_invalid(t *testing.T) {
 			AppID:             "2",
 			AppInstallationID: 1,
 			AppPrivateKey:     "private key",
-			AppKMSKey:         testKMSKey,
+			AppGCPKMSKey:      testKMSKey,
 		},
 		"kms key without version": {
 			AppID:             "2",
 			AppInstallationID: 1,
-			AppKMSKey:         "projects/p/locations/global/keyRings/r/cryptoKeys/k",
+			AppGCPKMSKey:      "projects/p/locations/global/keyRings/r/cryptoKeys/k",
 		},
 		"token and kms key": {
 			AppID:             "2",
 			AppInstallationID: 1,
-			AppKMSKey:         testKMSKey,
+			AppGCPKMSKey:      testKMSKey,
 			Token:             "token",
 		},
 	}
@@ -71,7 +71,7 @@ func TestAppConfigValidate_valid(t *testing.T) {
 		"app ID with kms key": {
 			AppID:             "1",
 			AppInstallationID: 2,
-			AppKMSKey:         testKMSKey,
+			AppGCPKMSKey:      testKMSKey,
 		},
 	}
 
@@ -160,7 +160,7 @@ func TestAppConfigFromString_valid(t *testing.T) {
 		"app ID with kms key": {
 			AppID:             "1",
 			AppInstallationID: 2,
-			AppKMSKey:         testKMSKey,
+			AppGCPKMSKey:      testKMSKey,
 		},
 	}
 
@@ -185,7 +185,7 @@ func TestAppConfigFromSecret_kmsKey(t *testing.T) {
 		Data: map[string][]byte{
 			"github_app_id":              []byte("2"),
 			"github_app_installation_id": []byte("3"),
-			"github_app_kms_key":         []byte(testKMSKey),
+			"github_app_gcp_kms_key":     []byte(testKMSKey),
 		},
 	}
 
@@ -194,7 +194,7 @@ func TestAppConfigFromSecret_kmsKey(t *testing.T) {
 	assert.Equal(t, &AppConfig{
 		AppID:             "2",
 		AppInstallationID: 3,
-		AppKMSKey:         testKMSKey,
+		AppGCPKMSKey:      testKMSKey,
 	}, appConfig)
 }
 
@@ -204,11 +204,11 @@ func TestAppConfigFromSecret_privateKeyAndKMSKey(t *testing.T) {
 			"github_app_id":              []byte("2"),
 			"github_app_installation_id": []byte("3"),
 			"github_app_private_key":     []byte("private key"),
-			"github_app_kms_key":         []byte(testKMSKey),
+			"github_app_gcp_kms_key":     []byte(testKMSKey),
 		},
 	}
 
 	appConfig, err := FromSecret(secret)
-	require.ErrorContains(t, err, "both github_app_private_key and github_app_kms_key provided")
+	require.ErrorContains(t, err, "both github_app_private_key and github_app_gcp_kms_key provided")
 	assert.Nil(t, appConfig)
 }

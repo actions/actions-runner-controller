@@ -31,7 +31,7 @@ func TestListenerConfigCarriesKMSKey(t *testing.T) {
 	appConfig, err := appconfig.FromSecret(&corev1.Secret{Data: map[string][]byte{
 		"github_app_id":              []byte("1"),
 		"github_app_installation_id": []byte("2"),
-		"github_app_kms_key":         []byte(kmsKey),
+		"github_app_gcp_kms_key":     []byte(kmsKey),
 	}})
 	require.NoError(t, err)
 
@@ -43,6 +43,6 @@ func TestListenerConfigCarriesKMSKey(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, secret.Data["config.json"], 0o600))
 	got, err := ghalistenerconfig.Read(context.Background(), path)
 	require.NoError(t, err)
-	assert.Equal(t, kmsKey, got.AppKMSKey)
+	assert.Equal(t, kmsKey, got.AppGCPKMSKey)
 	assert.Empty(t, got.AppPrivateKey)
 }

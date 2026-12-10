@@ -40,7 +40,7 @@ func getKMSSignClient() (kmsSignClient, error) {
 	}
 	c, err := newKMSSignClient(context.Background())
 	if err != nil {
-		return nil, fmt.Errorf("failed to create Cloud KMS client: %w", err)
+		return nil, fmt.Errorf("failed to create Google Cloud KMS client: %w", err)
 	}
 	sharedKMSClient = c
 	return c, nil
@@ -48,21 +48,21 @@ func getKMSSignClient() (kmsSignClient, error) {
 
 const kmsSignTimeout = 30 * time.Second
 
-// KMSJWTProvider signs GitHub App JWTs with Cloud KMS AsymmetricSign, so the
+// GCPKMSJWTProvider signs GitHub App JWTs with Google Cloud KMS AsymmetricSign, so the
 // private key never leaves KMS.
 //
 // It does not use scaleset.SignerJWTProvider because that requires the public
 // key, which roles/cloudkms.signer is not allowed to read.
 // https://cloud.google.com/kms/docs/create-validate-signatures
-type KMSJWTProvider struct {
+type GCPKMSJWTProvider struct {
 	ClientID string
-	// KeyVersion is a Cloud KMS CryptoKeyVersion resource name.
+	// KeyVersion is a Google Cloud KMS CryptoKeyVersion resource name.
 	KeyVersion string
 }
 
-var _ scaleset.JWTProvider = (*KMSJWTProvider)(nil)
+var _ scaleset.JWTProvider = (*GCPKMSJWTProvider)(nil)
 
-func (p *KMSJWTProvider) Token(ctx context.Context) (string, error) {
+func (p *GCPKMSJWTProvider) Token(ctx context.Context) (string, error) {
 	client, err := getKMSSignClient()
 	if err != nil {
 		return "", err

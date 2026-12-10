@@ -34,7 +34,7 @@ func kmsListenerConfig(kmsKey string) config.Config {
 		AppConfig: &appconfig.AppConfig{
 			AppID:             "1",
 			AppInstallationID: 2,
-			AppKMSKey:         kmsKey,
+			AppGCPKMSKey:      kmsKey,
 		},
 	}
 }
@@ -42,7 +42,7 @@ func kmsListenerConfig(kmsKey string) config.Config {
 func TestReadConfig_kmsKey(t *testing.T) {
 	got, err := config.Read(context.Background(), writeListenerConfig(t, kmsListenerConfig(testKMSKey)))
 	require.NoError(t, err)
-	assert.Equal(t, testKMSKey, got.AppKMSKey)
+	assert.Equal(t, testKMSKey, got.AppGCPKMSKey)
 	assert.Empty(t, got.AppPrivateKey)
 }
 
@@ -50,7 +50,7 @@ func TestReadConfig_privateKeyAndKMSKey(t *testing.T) {
 	cfg := kmsListenerConfig(testKMSKey)
 	cfg.AppPrivateKey = "private key"
 	_, err := config.Read(context.Background(), writeListenerConfig(t, cfg))
-	require.ErrorContains(t, err, "both github_app_private_key and github_app_kms_key provided")
+	require.ErrorContains(t, err, "both github_app_private_key and github_app_gcp_kms_key provided")
 }
 
 func TestActionsClient_kmsKey(t *testing.T) {

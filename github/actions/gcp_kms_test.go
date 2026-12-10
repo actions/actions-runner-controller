@@ -86,12 +86,12 @@ func useFakeKMS(t *testing.T, fake *fakeKMS) {
 	})
 }
 
-func TestKMSJWTProvider_token(t *testing.T) {
+func TestGCPKMSJWTProvider_token(t *testing.T) {
 	key := newTestRSAKey(t)
 	fake := &fakeKMS{key: key}
 	useFakeKMS(t, fake)
 
-	provider := &KMSJWTProvider{ClientID: "123", KeyVersion: testKMSKeyVersion}
+	provider := &GCPKMSJWTProvider{ClientID: "123", KeyVersion: testKMSKeyVersion}
 	for range 2 {
 		signed, err := provider.Token(context.Background())
 		require.NoError(t, err)
@@ -103,7 +103,7 @@ func TestKMSJWTProvider_token(t *testing.T) {
 	assert.Equal(t, testKMSKeyVersion, fake.lastName)
 }
 
-func TestKMSJWTProvider_clientCreatedOnce(t *testing.T) {
+func TestGCPKMSJWTProvider_clientCreatedOnce(t *testing.T) {
 	fake := &fakeKMS{key: newTestRSAKey(t)}
 	useFakeKMS(t, fake)
 	created := 0
@@ -112,7 +112,7 @@ func TestKMSJWTProvider_clientCreatedOnce(t *testing.T) {
 		return fake, nil
 	}
 
-	provider := &KMSJWTProvider{ClientID: "123", KeyVersion: testKMSKeyVersion}
+	provider := &GCPKMSJWTProvider{ClientID: "123", KeyVersion: testKMSKeyVersion}
 	for range 3 {
 		_, err := provider.Token(context.Background())
 		require.NoError(t, err)
@@ -120,7 +120,7 @@ func TestKMSJWTProvider_clientCreatedOnce(t *testing.T) {
 	assert.Equal(t, 1, created)
 }
 
-func TestKMSJWTProvider_clientErrorIsRetried(t *testing.T) {
+func TestGCPKMSJWTProvider_clientErrorIsRetried(t *testing.T) {
 	fake := &fakeKMS{key: newTestRSAKey(t)}
 	useFakeKMS(t, fake)
 	fail := true
@@ -131,7 +131,7 @@ func TestKMSJWTProvider_clientErrorIsRetried(t *testing.T) {
 		return fake, nil
 	}
 
-	provider := &KMSJWTProvider{ClientID: "123", KeyVersion: testKMSKeyVersion}
+	provider := &GCPKMSJWTProvider{ClientID: "123", KeyVersion: testKMSKeyVersion}
 	_, err := provider.Token(context.Background())
 	require.ErrorContains(t, err, "no credentials")
 
