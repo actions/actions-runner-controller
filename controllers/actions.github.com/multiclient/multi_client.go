@@ -122,10 +122,11 @@ func (o *ClientForOptions) identifier() (string, error) {
 		identifier += fmt.Sprintf(",token:%q,", o.AppConfig.Token)
 	} else {
 		identifier += fmt.Sprintf(
-			",appID:%q,installationID:%q,key:%q",
+			",appID:%q,installationID:%q,key:%q,kmsKey:%q",
 			o.AppConfig.AppID,
 			strconv.FormatInt(o.AppConfig.AppInstallationID, 10),
 			o.AppConfig.AppPrivateKey,
+			o.AppConfig.AppKMSKey,
 		)
 	}
 
@@ -162,6 +163,25 @@ func (o *ClientForOptions) newClient(httpClient scaleset.HTTPClient) (*scaleset.
 		)
 		if err != nil {
 			return nil, fmt.Errorf("failed to instantiate client with personal access token auth: %w", err)
+		}
+		return c, nil
+	}
+
+	if o.AppConfig.AppKMSKey != "" {
+		c, err := scaleset.NewClientWithJWTProvider(
+			scaleset.ClientWithJWTProviderConfig{
+				GitHubConfigURL: o.GithubConfigURL,
+				InstallationID:  o.AppConfig.AppInstallationID,
+				SystemInfo:      systemInfo,
+			},
+			&actions.KMSJWTProvider{
+				ClientID:   o.AppConfig.AppID,
+				KeyVersion: o.AppConfig.AppKMSKey,
+			},
+			options...,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("failed to instantiate client with GitHub App auth signed by Cloud KMS: %w", err)
 		}
 		return c, nil
 	}
