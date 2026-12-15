@@ -37,7 +37,7 @@ var (
 
 	testResultCMNamePrefix = "test-result-"
 
-	RunnerVersion               = "2.338.2"
+	RunnerVersion               = "2.339.0"
 	RunnerContainerHooksVersion = "0.9.0"
 )
 
