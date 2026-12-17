@@ -89,7 +89,7 @@ volumeMounts:
 
 {{- define "runner-mode-dind.copy-externals" -}}
 name: init-dind-externals
-image: ghcr.io/actions/actions-runner:latest
+image: {{ include "runner.image" . | quote }}
 command: ["cp", "-r", "/home/runner/externals/.", "/home/runner/tmpDir/"]
 volumeMounts:
   - name: dind-externals
