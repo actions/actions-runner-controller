@@ -2551,10 +2551,15 @@ var _ = Describe("Test AutoscalingRunnerSet with a stale runner scale set", Orde
 				},
 			}
 			Expect(controller.SetupWithManager(mgr)).To(Succeed(), "failed to setup controller")
-			startManagers(GinkgoT(), mgr)
 
 			autoscalingRunnerSet = newAutoscalingRunnerSet(autoscalingNS.Name, configSecret.Name, registeredAnnotations(staleRunnerScaleSetID))
 			Expect(k8sClient.Create(ctx, autoscalingRunnerSet)).To(Succeed(), "failed to create AutoScalingRunnerSet")
+			// Seed an existing runner set so the test checks revision advancement
+			// on recovery, even when label reconciliation discovers the stale ID first.
+			runners, err := controller.newEphemeralRunnerSet(autoscalingRunnerSet)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Create(ctx, runners)).To(Succeed(), "failed to create EphemeralRunnerSet with the stale ID")
+			startManagers(GinkgoT(), mgr)
 		})
 
 		It("registers the runner scale set again and creates the listener with the new ID", func() {
