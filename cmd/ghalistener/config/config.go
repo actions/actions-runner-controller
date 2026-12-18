@@ -13,6 +13,7 @@ import (
 	"github.com/actions/actions-runner-controller/apis/actions.github.com/v1alpha1"
 	"github.com/actions/actions-runner-controller/apis/actions.github.com/v1alpha1/appconfig"
 	"github.com/actions/actions-runner-controller/build"
+	"github.com/actions/actions-runner-controller/github/actions"
 	"github.com/actions/actions-runner-controller/logger"
 	"github.com/actions/actions-runner-controller/vault"
 	"github.com/actions/actions-runner-controller/vault/azurekeyvault"
@@ -176,8 +177,25 @@ func (c *Config) ActionsClient(logger *slog.Logger, clientOptions ...scaleset.HT
 	options = append(options, scaleset.WithHTTPClient(scaleset.NewHTTPClient(httpConfig)))
 
 	var client *scaleset.Client
-	switch c.Token {
-	case "":
+	switch {
+	case c.Token == "" && c.AppConfig.AppGCPKMSKey != "":
+		c, err := scaleset.NewClientWithJWTProvider(
+			scaleset.ClientWithJWTProviderConfig{
+				GitHubConfigURL: c.ConfigureURL,
+				InstallationID:  c.AppConfig.AppInstallationID,
+				SystemInfo:      systemInfo,
+			},
+			&actions.GCPKMSJWTProvider{
+				ClientID:   c.AppConfig.AppID,
+				KeyVersion: c.AppConfig.AppGCPKMSKey,
+			},
+			options...,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("failed to instantiate client with GitHub App auth signed by Google Cloud KMS: %w", err)
+		}
+		client = c
+	case c.Token == "":
 		c, err := scaleset.NewClientWithGitHubApp(
 			scaleset.ClientWithGitHubAppConfig{
 				GitHubConfigURL: c.ConfigureURL,
