@@ -93,6 +93,12 @@ func TestValidateSession(t *testing.T) {
 				Statistics:      &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 1},
 			},
 		},
+		"valid http queue url": {
+			session: scaleset.RunnerScaleSetSession{
+				SessionID:       sessionID,
+				MessageQueueURL: "http://localhost:8080/scalesets/message?sessionId=123",
+			},
+		},
 		"empty queue url": {
 			session: scaleset.RunnerScaleSetSession{
 				SessionID:       sessionID,
@@ -108,6 +114,20 @@ func TestValidateSession(t *testing.T) {
 			},
 			wantErr: "empty messageQueueUrl",
 		},
+		"leading whitespace queue url": {
+			session: scaleset.RunnerScaleSetSession{
+				SessionID:       sessionID,
+				MessageQueueURL: " https://broker.actions.githubusercontent.com/scalesets/message",
+			},
+			wantErr: "malformed messageQueueUrl",
+		},
+		"trailing whitespace queue url": {
+			session: scaleset.RunnerScaleSetSession{
+				SessionID:       sessionID,
+				MessageQueueURL: "https://broker.actions.githubusercontent.com/scalesets/message\n",
+			},
+			wantErr: "malformed messageQueueUrl",
+		},
 		"relative queue url missing scheme and host": {
 			session: scaleset.RunnerScaleSetSession{
 				SessionID:       sessionID,
@@ -119,6 +139,27 @@ func TestValidateSession(t *testing.T) {
 			session: scaleset.RunnerScaleSetSession{
 				SessionID:       sessionID,
 				MessageQueueURL: "https://",
+			},
+			wantErr: "malformed messageQueueUrl",
+		},
+		"queue url missing hostname with port": {
+			session: scaleset.RunnerScaleSetSession{
+				SessionID:       sessionID,
+				MessageQueueURL: "https://:443/scalesets/message",
+			},
+			wantErr: "malformed messageQueueUrl",
+		},
+		"unsupported scheme queue url": {
+			session: scaleset.RunnerScaleSetSession{
+				SessionID:       sessionID,
+				MessageQueueURL: "ftp://broker.actions.githubusercontent.com/scalesets/message",
+			},
+			wantErr: "malformed messageQueueUrl",
+		},
+		"javascript scheme queue url": {
+			session: scaleset.RunnerScaleSetSession{
+				SessionID:       sessionID,
+				MessageQueueURL: "javascript://broker.actions.githubusercontent.com/%0aalert(1)",
 			},
 			wantErr: "malformed messageQueueUrl",
 		},

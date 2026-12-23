@@ -108,12 +108,15 @@ var errInvalidSession = errors.New("invalid message session")
 // validateSession ensures the broker returned a usable message queue URL
 // before the listener applies initial statistics or starts polling.
 func validateSession(session scaleset.RunnerScaleSetSession) error {
-	rawURL := strings.TrimSpace(session.MessageQueueURL)
-	if rawURL == "" {
+	trimmed := strings.TrimSpace(session.MessageQueueURL)
+	if trimmed == "" {
 		return fmt.Errorf("%w: empty messageQueueUrl (sessionId=%s)", errInvalidSession, session.SessionID)
 	}
-	u, err := url.Parse(rawURL)
-	if err != nil || u.Scheme == "" || u.Host == "" {
+	if trimmed != session.MessageQueueURL {
+		return fmt.Errorf("%w: malformed messageQueueUrl %q (sessionId=%s)", errInvalidSession, session.MessageQueueURL, session.SessionID)
+	}
+	u, err := url.Parse(session.MessageQueueURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 		return fmt.Errorf("%w: malformed messageQueueUrl %q (sessionId=%s)", errInvalidSession, session.MessageQueueURL, session.SessionID)
 	}
 	return nil
