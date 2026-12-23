@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"log"
 	"math/rand/v2"
+	"net/url"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -37,26 +39,57 @@ func main() {
 		os.Exit(1)
 	}
 
+	if err := runLoop(ctx, func(ctx context.Context) error {
+		return run(ctx, config)
+	}, sleepContext); err != nil {
+		log.Printf("Application returned an error: %v", err)
+		os.Exit(1)
+	}
+}
+
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func runLoop(ctx context.Context, runFn func(context.Context) error, sleep func(context.Context, time.Duration) bool) error {
+	invalidSessionAttempts := 0
 	for {
-		err := run(ctx, config)
+		err := runFn(ctx)
 		if err == nil {
-			return
+			return nil
 		}
 
-		wait, ok := rateLimitWait(err)
-		if !ok {
-			log.Printf("Application returned an error: %v", err)
-			os.Exit(1)
+		if wait, ok := rateLimitWait(err); ok {
+			invalidSessionAttempts = 0
+			// Exiting would get the pod recreated at once, and the new pod would
+			// hit the same spent quota, so wait for the reset in-process.
+			log.Printf("Rate limited by GitHub, restarting the listener in %s: %v", wait.Round(time.Second), err)
+			if !sleep(ctx, wait) {
+				return nil
+			}
+			continue
 		}
 
-		// Exiting would get the pod recreated at once, and the new pod would
-		// hit the same spent quota, so wait for the reset in-process.
-		log.Printf("Rate limited by GitHub, restarting the listener in %s: %v", wait.Round(time.Second), err)
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(wait):
+		if wait, ok := invalidSessionWait(err, invalidSessionAttempts); ok {
+			invalidSessionAttempts++
+			// Exiting would get the pod recreated immediately with no backoff
+			// while the broker is still returning malformed sessions, so back off
+			// and retry session creation in-process.
+			log.Printf("Received invalid message session from GitHub, restarting the listener in %s: %v", wait.Round(time.Second), err)
+			if !sleep(ctx, wait) {
+				return nil
+			}
+			continue
 		}
+
+		return err
 	}
 }
 
@@ -64,7 +97,48 @@ const (
 	rateLimitFallbackWait = time.Minute
 	rateLimitMaxWait      = time.Hour
 	rateLimitMaxJitter    = 30 * time.Second
+
+	invalidSessionInitialWait = 5 * time.Second
+	invalidSessionMaxWait     = time.Minute
+	invalidSessionMaxJitter   = 5 * time.Second
 )
+
+var errInvalidSession = errors.New("invalid message session")
+
+// validateSession ensures the broker returned a usable message queue URL
+// before the listener applies initial statistics or starts polling.
+func validateSession(session scaleset.RunnerScaleSetSession) error {
+	rawURL := strings.TrimSpace(session.MessageQueueURL)
+	if rawURL == "" {
+		return fmt.Errorf("%w: empty messageQueueUrl (sessionId=%s)", errInvalidSession, session.SessionID)
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return fmt.Errorf("%w: malformed messageQueueUrl %q (sessionId=%s)", errInvalidSession, session.MessageQueueURL, session.SessionID)
+	}
+	return nil
+}
+
+// invalidSessionWait reports how long to wait before recreating a message
+// session after receiving an invalid session response, and false when err is
+// not an invalid session error.
+func invalidSessionWait(err error, attempt int) (time.Duration, bool) {
+	if !errors.Is(err, errInvalidSession) {
+		return 0, false
+	}
+
+	wait := invalidSessionInitialWait
+	for range attempt {
+		if wait >= invalidSessionMaxWait {
+			wait = invalidSessionMaxWait
+			break
+		}
+		wait *= 2
+	}
+	wait = min(wait, invalidSessionMaxWait)
+
+	return wait + rand.N(invalidSessionMaxJitter), true
+}
 
 // rateLimitWait reports how long to wait before restarting the listener
 // after err, and false when err is not a rate limit.
@@ -134,6 +208,10 @@ func run(ctx context.Context, config *config.Config) error {
 			logger.Error("Failed to close session client", "error", err)
 		}
 	}()
+
+	if err := validateSession(sessionClient.Session()); err != nil {
+		return err
+	}
 
 	if metricsExporter != nil {
 		metricsExporter.RecordStatic(config.MinRunners, config.MaxRunners)
