@@ -1428,8 +1428,9 @@ var _ = Describe("EphemeralRunner", func() {
 				return kerrors.IsNotFound(k8sClient.Get(ctx, key, new(v1alpha1.EphemeralRunner)))
 			}, ephemeralRunnerTimeout, ephemeralRunnerInterval).Should(BeTrue(), "the released runner should be deleted")
 
-			Expect(k8sClient.Get(ctx, key, pod)).To(Succeed(), "the pod should be left to the node lifecycle")
-			Expect(pod.DeletionTimestamp.IsZero()).To(BeFalse())
+			Eventually(func() bool {
+				return kerrors.IsNotFound(k8sClient.Get(ctx, key, new(corev1.Pod)))
+			}, ephemeralRunnerTimeout, ephemeralRunnerInterval).Should(BeTrue(), "the pod past its deadline should be force deleted, not left hanging")
 		})
 	})
 
