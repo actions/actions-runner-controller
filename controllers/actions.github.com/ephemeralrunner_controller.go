@@ -1208,25 +1208,15 @@ func runnerIDFromJITSecret(secret *corev1.Secret) (int, error) {
 // registration is already released, so the Actions finalizer is dropped first,
 // and the finalizer leaves the terminating pod alone.
 func (r *EphemeralRunnerReconciler) releaseRunnerOfTerminatingPod(ctx context.Context, ephemeralRunner *v1alpha1.EphemeralRunner, pod *corev1.Pod, initialRunnerID int, log logr.Logger) (ctrl.Result, error) {
+	// Only a kubelet holds a pod past its deadline. A pod not bound to a node
+	// is removed by the API server right away, and its delete event re-creates
+	// it through the usual path.
+	if pod.Spec.NodeName == "" {
+		return ctrl.Result{}, nil
+	}
 	if wait := time.Until(pod.DeletionTimestamp.Time); wait > 0 {
 		log.Info("Runner pod is terminating, checking the runner again once its grace period ends", "requeueAfter", wait)
 		return ctrl.Result{RequeueAfter: wait}, nil
-	}
-
-	// The cache can still hold a pod the API server has already removed, and
-	// a removed pod is re-created on its delete event instead.
-	if r.APIReader == nil {
-		return ctrl.Result{}, errors.New("APIReader is not configured, cannot confirm the runner pod is still terminating")
-	}
-	livePod := new(corev1.Pod)
-	if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(pod), livePod); err != nil {
-		if kerrors.IsNotFound(err) {
-			return ctrl.Result{}, nil
-		}
-		return ctrl.Result{}, fmt.Errorf("failed to get the runner pod: %w", err)
-	}
-	if livePod.UID != pod.UID || livePod.DeletionTimestamp.IsZero() {
-		return ctrl.Result{}, nil
 	}
 
 	runnerID := ephemeralRunner.Status.RunnerID

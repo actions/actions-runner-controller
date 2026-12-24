@@ -11,11 +11,13 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// holdPodTerminating deletes the runner pod gracefully and keeps it in the API,
-// as a kubelet does during the grace period, or forever on a lost node.
+// holdPodTerminating binds the runner pod to a node, deletes it gracefully and
+// keeps it in the API, as a kubelet does during the grace period, or forever on
+// a lost node.
 func (f *unrecordedRunnerIDFixture) holdPodTerminating() {
 	ctx := f.t.Context()
 	pod := f.pod()
+	pod.Spec.NodeName = "lost-node"
 	pod.Finalizers = append(pod.Finalizers, "test.actions.github.com/kubelet")
 	require.NoError(f.t, f.c.Update(ctx, pod))
 	require.NoError(f.t, f.c.Delete(ctx, pod))
@@ -94,6 +96,7 @@ func TestRunnerOfTerminatingPodIsLeftAloneUntilItsGracePeriodEnds(t *testing.T) 
 	f := newUnrecordedRunnerIDFixture(t, 0)
 	f.reply = nil
 	pod := f.pod()
+	pod.Spec.NodeName = "node"
 	deadline := metav1.NewTime(time.Now().Add(time.Hour))
 	pod.DeletionTimestamp = &deadline
 
