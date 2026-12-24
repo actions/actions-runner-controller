@@ -46,11 +46,12 @@ import (
 const (
 	ephemeralRunnerFinalizerName        = "ephemeralrunner.actions.github.com/finalizer"
 	ephemeralRunnerActionsFinalizerName = "ephemeralrunner.actions.github.com/runner-registration-finalizer"
-
-	// busyRunnerRequeueInterval is how long a runner being deleted while its
-	// pod is still executing a job waits before the service is asked again.
-	busyRunnerRequeueInterval = 30 * time.Second
 )
+
+// busyRunnerRequeueInterval is how long a runner the service reports as still
+// executing a job waits before the service is asked again, whether it is being
+// deleted or its pod is terminating. A variable so tests can shorten it.
+var busyRunnerRequeueInterval = 30 * time.Second
 
 // EphemeralRunnerReconciler reconciles a EphemeralRunner object
 type EphemeralRunnerReconciler struct {

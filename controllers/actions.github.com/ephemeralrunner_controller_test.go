@@ -1335,6 +1335,11 @@ var _ = Describe("EphemeralRunner", func() {
 
 		BeforeEach(func() {
 			ctx = context.Background()
+			// Restored after the manager stops, since cleanups run in reverse.
+			previousInterval := busyRunnerRequeueInterval
+			busyRunnerRequeueInterval = time.Second
+			DeferCleanup(func() { busyRunnerRequeueInterval = previousInterval })
+
 			autoscalingNS, mgr := createNamespace(GinkgoT(), k8sClient)
 			configSecret := createDefaultSecret(GinkgoT(), k8sClient, autoscalingNS.Name)
 			jobRunning.Store(true)
@@ -1421,7 +1426,7 @@ var _ = Describe("EphemeralRunner", func() {
 
 			Eventually(func() bool {
 				return kerrors.IsNotFound(k8sClient.Get(ctx, key, new(v1alpha1.EphemeralRunner)))
-			}, busyRunnerRequeueInterval+ephemeralRunnerTimeout, ephemeralRunnerInterval).Should(BeTrue(), "the released runner should be deleted")
+			}, ephemeralRunnerTimeout, ephemeralRunnerInterval).Should(BeTrue(), "the released runner should be deleted")
 
 			Expect(k8sClient.Get(ctx, key, pod)).To(Succeed(), "the pod should be left to the node lifecycle")
 			Expect(pod.DeletionTimestamp.IsZero()).To(BeFalse())
