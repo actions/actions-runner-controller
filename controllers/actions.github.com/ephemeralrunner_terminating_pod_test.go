@@ -248,6 +248,64 @@ func TestRunnerLinkedPodsAreForceDeletedPastTheirDeadline(t *testing.T) {
 	require.True(t, deletes.forceDeleted(linked))
 }
 
+func TestFinishedRunnerComesBackToForceDeleteItsPod(t *testing.T) {
+	f := newUnrecordedRunnerIDFixture(t, 0)
+	deletes := f.recordPodDeletes()
+	_, err := f.reconcileRunner()
+	require.NoError(t, err)
+
+	runner := f.runner()
+	failed := runner.DeepCopy()
+	failed.Status.Phase = v1alpha1.EphemeralRunnerPhaseFailed
+	require.NoError(t, f.c.Status().Patch(t.Context(), failed, client.MergeFrom(runner)))
+	f.holdPodTerminating(f.pod())
+
+	// A lost node sends no pod events, so only the requeue brings the
+	// finished runner back to the pod.
+	deletes.shift = time.Hour
+	result, err := f.reconcileRunner()
+	require.NoError(t, err)
+	require.Greater(t, result.RequeueAfter, 59*time.Minute)
+	require.Empty(t, deletes.deletes)
+
+	deletes.shift = 0
+	pod := f.pod()
+	_, err = f.reconcileRunner()
+	require.NoError(t, err)
+	require.True(t, deletes.forceDeleted(pod))
+}
+
+func TestRunnerFinalizerHoldingForItsPodDoesNotQueueARemovedRegistration(t *testing.T) {
+	f := newUnrecordedRunnerIDFixture(t, 0)
+	deletes := f.recordPodDeletes()
+	_, err := f.reconcileRunner()
+	require.NoError(t, err)
+
+	// A live pod on a node, so its graceful delete is not confirmed at once.
+	pod := f.pod()
+	pod.Spec.NodeName = "node"
+	pod.Finalizers = append(pod.Finalizers, "test.actions.github.com/kubelet")
+	require.NoError(t, f.c.Update(t.Context(), pod))
+
+	f.reply = nil
+	require.NoError(t, f.c.Delete(t.Context(), f.runner()))
+	result, err := f.reconcileRunner()
+	require.NoError(t, err)
+	require.Positive(t, result.RequeueAfter, "the finalizer should wait for the pod")
+	require.Equal(t, []int64{unrecordedTestRunnerID}, f.removals, "a live pod's runner is removed synchronously")
+	runner := f.runner()
+	require.NotNil(t, runner)
+	require.NotContains(t, runner.Finalizers, ephemeralRunnerActionsFinalizerName, "the removed registration should be persisted while holding for the pod")
+
+	pod = f.pod()
+	_, err = f.reconcileRunner()
+	require.NoError(t, err)
+	require.Nil(t, f.runner())
+	require.Empty(t, f.queue.queued(), "a registration removed synchronously must not be queued again")
+	require.Equal(t, []int64{unrecordedTestRunnerID}, f.removals)
+	require.True(t, deletes.forceDeleted(pod))
+}
+
 func TestRunnerOfLivePodIsNotRemovedFromTheService(t *testing.T) {
 	f := newUnrecordedRunnerIDFixture(t, 0)
 	f.reply = nil
