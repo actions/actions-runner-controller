@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/actions/actions-runner-controller/apis/actions.github.com/v1alpha1"
@@ -1323,6 +1324,107 @@ var _ = Describe("EphemeralRunner", func() {
 				ephemeralRunnerTimeout,
 				ephemeralRunnerInterval,
 			).Should(BeEquivalentTo(true))
+		})
+	})
+
+	Describe("Runner pod on a lost node", func() {
+		var ctx context.Context
+		var ephemeralRunner *v1alpha1.EphemeralRunner
+		var jobRunning atomic.Bool
+		var removals atomic.Int32
+
+		BeforeEach(func() {
+			ctx = context.Background()
+			autoscalingNS, mgr := createNamespace(GinkgoT(), k8sClient)
+			configSecret := createDefaultSecret(GinkgoT(), k8sClient, autoscalingNS.Name)
+			jobRunning.Store(true)
+			removals.Store(0)
+
+			controller := &EphemeralRunnerReconciler{
+				Client: mgr.GetClient(),
+				Scheme: mgr.GetScheme(),
+				Log:    logf.Log,
+				ResourceBuilder: ResourceBuilder{
+					ResourceCache: newTestResourceCache(),
+					SecretResolver: secretresolver.New(mgr.GetClient(), scalefake.NewMultiClient(
+						scalefake.WithClient(
+							scalefake.NewClient(
+								scalefake.WithGenerateJitRunnerConfig(
+									&scaleset.RunnerScaleSetJitRunnerConfig{
+										Runner:           &scaleset.RunnerReference{ID: 1, Name: "test-runner"},
+										EncodedJITConfig: "fake-jit-config",
+									},
+									nil,
+								),
+								scalefake.WithRemoveRunnerFunc(func(context.Context, int64) error {
+									removals.Add(1)
+									if jobRunning.Load() {
+										return fmt.Errorf("%w: %w", scaleset.ConflictError, scaleset.JobStillRunningError)
+									}
+									return nil
+								}),
+							),
+						),
+					)),
+				},
+			}
+			Expect(controller.SetupWithManager(mgr)).To(Succeed())
+
+			// There is no kubelet in the test environment, so a graceful
+			// deletion of a pod bound to a node is never confirmed, which is
+			// what a lost node looks like to the API server.
+			ephemeralRunner = newExampleRunner("test-runner", autoscalingNS.Name, configSecret.Name)
+			ephemeralRunner.Spec.Spec.NodeName = "lost-node"
+			Expect(k8sClient.Create(ctx, ephemeralRunner)).To(Succeed())
+
+			startManagers(GinkgoT(), mgr)
+		})
+
+		It("It should keep the runner while the service reports its job running and delete it once released", func() {
+			key := client.ObjectKey{Name: ephemeralRunner.Name, Namespace: ephemeralRunner.Namespace}
+			pod := new(corev1.Pod)
+			Eventually(func() error {
+				return k8sClient.Get(ctx, key, pod)
+			}, ephemeralRunnerTimeout, ephemeralRunnerInterval).Should(Succeed())
+
+			pod.Status.Phase = corev1.PodRunning
+			pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, corev1.ContainerStatus{
+				Name:  v1alpha1.EphemeralRunnerContainerName,
+				State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.Now()}},
+			})
+			Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
+
+			updated := new(v1alpha1.EphemeralRunner)
+			Eventually(func() (v1alpha1.EphemeralRunnerPhase, error) {
+				err := k8sClient.Get(ctx, key, updated)
+				return updated.Status.Phase, err
+			}, ephemeralRunnerTimeout, ephemeralRunnerInterval).Should(BeEquivalentTo(v1alpha1.EphemeralRunnerPhasePending))
+
+			assignment := updated.DeepCopy()
+			assignment.Status.JobID = "job-1"
+			assignment.Status.WorkflowRunID = 1
+			Expect(k8sClient.Status().Patch(ctx, assignment, client.MergeFrom(updated))).To(Succeed())
+
+			// Taint-based eviction of the pod on the lost node.
+			Expect(k8sClient.Delete(ctx, pod, client.GracePeriodSeconds(1))).To(Succeed())
+
+			Eventually(func() int32 {
+				return removals.Load()
+			}, ephemeralRunnerTimeout, ephemeralRunnerInterval).Should(BeNumerically(">", 0), "the service should be asked once the grace period ends")
+			Consistently(func() (bool, error) {
+				err := k8sClient.Get(ctx, key, updated)
+				return updated.DeletionTimestamp.IsZero(), err
+			}, time.Second, ephemeralRunnerInterval).Should(BeTrue(), "a runner the service reports busy should be kept")
+
+			// The service fails the job of the lost runner.
+			jobRunning.Store(false)
+
+			Eventually(func() bool {
+				return kerrors.IsNotFound(k8sClient.Get(ctx, key, new(v1alpha1.EphemeralRunner)))
+			}, busyRunnerRequeueInterval+ephemeralRunnerTimeout, ephemeralRunnerInterval).Should(BeTrue(), "the released runner should be deleted")
+
+			Expect(k8sClient.Get(ctx, key, pod)).To(Succeed(), "the pod should be left to the node lifecycle")
+			Expect(pod.DeletionTimestamp.IsZero()).To(BeFalse())
 		})
 	})
 

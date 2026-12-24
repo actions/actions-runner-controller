@@ -1,0 +1,120 @@
+package actionsgithubcom
+
+import (
+	"testing"
+	"time"
+
+	"github.com/actions/actions-runner-controller/apis/actions.github.com/v1alpha1"
+	"github.com/go-logr/logr"
+	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+// holdPodTerminating deletes the runner pod gracefully and keeps it in the API,
+// as a kubelet does during the grace period, or forever on a lost node.
+func (f *unrecordedRunnerIDFixture) holdPodTerminating() {
+	ctx := f.t.Context()
+	pod := f.pod()
+	pod.Finalizers = append(pod.Finalizers, "test.actions.github.com/kubelet")
+	require.NoError(f.t, f.c.Update(ctx, pod))
+	require.NoError(f.t, f.c.Delete(ctx, pod))
+	require.False(f.t, f.pod().DeletionTimestamp.IsZero())
+}
+
+func (f *unrecordedRunnerIDFixture) assignJob() {
+	runner := f.runner()
+	assigned := runner.DeepCopy()
+	assigned.Status.JobID = "job-1"
+	assigned.Status.WorkflowRunID = 1
+	require.NoError(f.t, f.c.Status().Patch(f.t.Context(), assigned, client.MergeFrom(runner)))
+}
+
+func TestRunnerOfTerminatingPodIsKeptWhileTheServiceReportsItBusy(t *testing.T) {
+	f := newUnrecordedRunnerIDFixture(t, 0)
+	_, err := f.reconcileRunner()
+	require.NoError(t, err)
+	f.assignJob()
+	f.holdPodTerminating()
+
+	result, err := f.reconcileRunner()
+	require.NoError(t, err)
+	require.Equal(t, busyRunnerRequeueInterval, result.RequeueAfter, "a terminating pod sends no more events, the runner must be checked again")
+	require.Equal(t, []int64{unrecordedTestRunnerID}, f.removals)
+	runner := f.runner()
+	require.True(t, runner.DeletionTimestamp.IsZero(), "a runner the service reports busy was deleted")
+	require.Equal(t, v1alpha1.EphemeralRunnerPhaseRunning, runner.Status.Phase)
+
+	// The service fails the job of a runner on a lost node, and then accepts
+	// the removal.
+	f.reply = nil
+	_, err = f.reconcileRunner()
+	require.NoError(t, err)
+	runner = f.runner()
+	require.NotNil(t, runner)
+	require.False(t, runner.DeletionTimestamp.IsZero(), "a runner removed from the service was kept")
+	require.NotContains(t, runner.Finalizers, ephemeralRunnerActionsFinalizerName)
+
+	_, err = f.reconcileRunner()
+	require.NoError(t, err)
+	require.Nil(t, f.runner())
+	require.Empty(t, f.queue.queued(), "the registration is already released")
+	require.Equal(t, []int64{unrecordedTestRunnerID, unrecordedTestRunnerID}, f.removals)
+	require.NotNil(t, f.pod(), "the terminating pod must be left to the kubelet or the node lifecycle")
+
+	stuck := f.runnerKey.Name
+	_, err = f.reconcileSet()
+	require.NoError(t, err)
+	var runners v1alpha1.EphemeralRunnerList
+	require.NoError(t, f.c.List(t.Context(), &runners, client.InNamespace(f.set.Namespace)))
+	require.Len(t, runners.Items, 1)
+	require.NotEqual(t, stuck, runners.Items[0].Name, "the set should replace the released runner")
+}
+
+func TestIdleRunnerOfTerminatingPodIsReleasedImmediately(t *testing.T) {
+	f := newUnrecordedRunnerIDFixture(t, 0)
+	f.reply = nil
+	f.holdPodTerminating()
+
+	_, err := f.reconcileRunner()
+	require.NoError(t, err)
+	require.Equal(t, []int64{unrecordedTestRunnerID}, f.removals, "the runner ID is recovered from the jitconfig secret")
+	runner := f.runner()
+	require.NotNil(t, runner)
+	require.False(t, runner.DeletionTimestamp.IsZero())
+
+	_, err = f.reconcileRunner()
+	require.NoError(t, err)
+	require.Nil(t, f.runner())
+	require.Empty(t, f.queue.queued())
+	require.NotNil(t, f.pod())
+}
+
+func TestRunnerOfTerminatingPodIsLeftAloneUntilItsGracePeriodEnds(t *testing.T) {
+	f := newUnrecordedRunnerIDFixture(t, 0)
+	f.reply = nil
+	pod := f.pod()
+	deadline := metav1.NewTime(time.Now().Add(time.Hour))
+	pod.DeletionTimestamp = &deadline
+
+	result, err := f.runnerController.releaseRunnerOfTerminatingPod(t.Context(), f.runner(), pod, unrecordedTestRunnerID, logr.Discard())
+	require.NoError(t, err)
+	require.Greater(t, result.RequeueAfter, 59*time.Minute, "the runner should be checked again when the grace period ends")
+	require.LessOrEqual(t, result.RequeueAfter, time.Hour)
+	require.Empty(t, f.removals, "the service must not be asked during the grace period")
+	require.True(t, f.runner().DeletionTimestamp.IsZero())
+}
+
+func TestRunnerOfLivePodIsNotRemovedFromTheService(t *testing.T) {
+	f := newUnrecordedRunnerIDFixture(t, 0)
+	f.reply = nil
+
+	for range 2 {
+		result, err := f.reconcileRunner()
+		require.NoError(t, err)
+		require.Zero(t, result.RequeueAfter)
+	}
+	require.Empty(t, f.removals)
+	require.True(t, f.runner().DeletionTimestamp.IsZero())
+	f.requirePodKept()
+}
