@@ -84,8 +84,8 @@ func autoscalingRunnerSetOwnerIndexValue(namespace, name string) string {
 
 func newGroupVersionOwnerKindIndexer(ownerKind string, otherOwnerKinds ...string) client.IndexerFunc {
 	owners := append([]string{ownerKind}, otherOwnerKinds...)
+	groupVersion := v1alpha1.GroupVersion.String()
 	return func(o client.Object) []string {
-		groupVersion := v1alpha1.GroupVersion.String()
 		owner := metav1.GetControllerOfNoCopy(o)
 		if owner == nil {
 			return nil
