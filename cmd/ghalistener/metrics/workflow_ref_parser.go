@@ -33,14 +33,12 @@ func ParseWorkflowRef(workflowRef string) WorkflowRefInfo {
 		return info
 	}
 
-	// Split by @ to separate path and ref
-	parts := strings.Split(workflowRef, "@")
-	if len(parts) != 2 {
+	// Split on the first @ to separate path and ref.
+	// The ref itself may contain @ (e.g. refs/heads/feat@x is a valid branch).
+	workflowPath, ref, ok := strings.Cut(workflowRef, "@")
+	if !ok {
 		return info
 	}
-
-	workflowPath := parts[0]
-	ref := parts[1]
 
 	// Extract workflow name from path
 	// The path format is: {owner}/{repo}/.github/workflows/{workflow_file}
