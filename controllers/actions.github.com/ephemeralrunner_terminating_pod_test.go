@@ -8,6 +8,7 @@ import (
 	"github.com/actions/actions-runner-controller/apis/actions.github.com/v1alpha1"
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -84,7 +85,7 @@ func TestRunnerOfTerminatingPodIsKeptWhileTheServiceReportsItBusy(t *testing.T) 
 	require.NoError(t, err)
 	require.Nil(t, f.runner())
 	require.Empty(t, f.queue.queued(), "the registration is already released")
-	require.Equal(t, []int64{unrecordedTestRunnerID, unrecordedTestRunnerID}, f.removals)
+	require.Equal(t, []int64{unrecordedTestRunnerID, unrecordedTestRunnerID, unrecordedTestRunnerID}, f.removals, "cleanup confirms the removal again right before force deleting")
 	require.Equal(t, []string{f.runnerKey.Name}, *forced, "the pod past its deadline must be force deleted, not left hanging")
 
 	stuck := f.runnerKey.Name
@@ -141,6 +142,53 @@ func TestDeletedRunnerOfStuckPodIsKeptWhileTheServiceReportsItBusy(t *testing.T)
 	require.NoError(t, err)
 	require.Nil(t, f.runner())
 	require.Empty(t, f.queue.queued(), "the registration is already released")
+	require.Equal(t, []string{f.runnerKey.Name}, *forced)
+}
+
+func TestStuckPodIsNotForceDeletedWhenItsDeadlinePassesAfterTheFinalizerCheck(t *testing.T) {
+	f := newUnrecordedRunnerIDFixture(t, 0)
+	forced := f.recordForceDeletes()
+	_, err := f.reconcileRunner()
+	require.NoError(t, err)
+	f.assignJob()
+	f.holdPodTerminating()
+
+	// The finalizer reads the pod while it is still in its grace period, and
+	// the deadline passes before cleanup reads it again.
+	f.runnerController.APIReader = interceptor.NewClient(f.c, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if err := c.Get(ctx, key, obj, opts...); err != nil {
+				return err
+			}
+			if pod, ok := obj.(*corev1.Pod); ok && !pod.DeletionTimestamp.IsZero() {
+				deadline := metav1.NewTime(time.Now().Add(time.Minute))
+				pod.DeletionTimestamp = &deadline
+			}
+			return nil
+		},
+	})
+	require.NoError(t, f.c.Delete(t.Context(), f.runner()))
+
+	result, err := f.reconcileRunner()
+	require.NoError(t, err)
+	require.Equal(t, busyRunnerRequeueInterval, result.RequeueAfter)
+	require.Len(t, f.queue.queued(), 1, "the finalizer saw a pod in its grace period and queued the removal")
+	require.Equal(t, []int64{unrecordedTestRunnerID}, f.removals, "cleanup must ask the service before force deleting")
+	require.Empty(t, *forced, "the pod of a runner the service reports busy was force deleted")
+	runner := f.runner()
+	require.NotNil(t, runner)
+	require.NotContains(t, runner.Finalizers, ephemeralRunnerActionsFinalizerName)
+
+	// A retry no longer has the registration finalizer to go by.
+	_, err = f.reconcileRunner()
+	require.NoError(t, err)
+	require.Empty(t, *forced, "a retry force deleted the pod of a busy runner")
+	require.NotNil(t, f.runner())
+
+	f.reply = nil
+	_, err = f.reconcileRunner()
+	require.NoError(t, err)
+	require.Nil(t, f.runner())
 	require.Equal(t, []string{f.runnerKey.Name}, *forced)
 }
 
