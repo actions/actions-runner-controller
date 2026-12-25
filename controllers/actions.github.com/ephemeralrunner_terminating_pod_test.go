@@ -9,6 +9,7 @@ import (
 	"github.com/actions/actions-runner-controller/apis/actions.github.com/v1alpha1"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -16,8 +17,13 @@ import (
 
 // holdPodTerminating binds the runner pod to a node, deletes it gracefully and
 // keeps it in the API, as a kubelet does during the grace period, or forever on
-// a lost node. The fake API server puts the deadline at the time of deletion.
+// a lost node. The fake API server puts the deadline at the time of deletion,
+// so the clock skew margin is dropped to put the pod past it.
 func (f *unrecordedRunnerIDFixture) holdPodTerminating() {
+	margin := podDeletionDeadlineMargin
+	podDeletionDeadlineMargin = 0
+	f.t.Cleanup(func() { podDeletionDeadlineMargin = margin })
+
 	ctx := f.t.Context()
 	pod := f.pod()
 	pod.UID = "runner-pod-uid"
@@ -153,4 +159,50 @@ func TestRunnerOfTerminatingPodIsCheckedAgainWhenItsGracePeriodEnds(t *testing.T
 			require.Empty(t, f.removals)
 		})
 	}
+}
+
+func TestStuckPodIsForceDeletedWhenTheCacheHasNotSeenIt(t *testing.T) {
+	f := newUnrecordedRunnerIDFixture(t, 0)
+	_, err := f.reconcileRunner()
+	require.NoError(t, err)
+	f.holdPodTerminating()
+	f.reply = nil
+	require.NoError(t, f.c.Delete(t.Context(), f.runner()))
+
+	var forced int
+	f.runnerController.Client = interceptor.NewClient(f.c, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*corev1.Pod); ok {
+				return kerrors.NewNotFound(corev1.Resource("pods"), key.Name)
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			var o client.DeleteOptions
+			o.ApplyOptions(opts)
+			if o.GracePeriodSeconds != nil && *o.GracePeriodSeconds == 0 && *o.Preconditions.UID == "runner-pod-uid" {
+				forced++
+			}
+			return c.Delete(ctx, obj, opts...)
+		},
+	})
+
+	_, err = f.reconcileRunner()
+	require.NoError(t, err)
+	require.Nil(t, f.runner())
+	require.Equal(t, 1, forced, "the pod checked through the API must be force deleted, whatever the cache shows")
+}
+
+func TestRunnerOfPodJustPastItsDeadlineIsGivenTheClockSkewMargin(t *testing.T) {
+	f := newUnrecordedRunnerIDFixture(t, 0)
+	_, err := f.reconcileRunner()
+	require.NoError(t, err)
+	f.holdPodTerminating()
+	podDeletionDeadlineMargin = time.Minute
+
+	result, err := f.reconcileRunner()
+	require.NoError(t, err)
+	require.Greater(t, result.RequeueAfter, 59*time.Second, "the runner must be checked again once the margin has passed")
+	require.True(t, f.runner().DeletionTimestamp.IsZero())
+	require.Empty(t, f.removals)
 }
