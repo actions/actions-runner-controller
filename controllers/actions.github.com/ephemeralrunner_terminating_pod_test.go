@@ -421,6 +421,52 @@ func TestRunnerFinalizerWaitsForContainerHookPods(t *testing.T) {
 	require.True(t, deletes.forceDeleted(linked), "workflow pods have no owner, they must not be left hanging")
 }
 
+func TestSetReplacesRunnerHeldOnlyForItsPod(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		reply    error
+		replaced bool
+	}{
+		{name: "registration released", reply: nil, replaced: true},
+		{name: "runner still busy", reply: errUnrecordedTestJobStillRunning, replaced: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newUnrecordedRunnerIDFixture(t, 0)
+			_, err := f.reconcileRunner()
+			require.NoError(t, err)
+
+			// A live pod on a node, so its graceful delete is not confirmed at once.
+			pod := f.pod()
+			pod.Spec.NodeName = "node"
+			pod.Finalizers = append(pod.Finalizers, "test.actions.github.com/kubelet")
+			require.NoError(t, f.c.Update(t.Context(), pod))
+
+			f.reply = tc.reply
+			require.NoError(t, f.c.Delete(t.Context(), f.runner()))
+			result, err := f.reconcileRunner()
+			require.NoError(t, err)
+			require.Positive(t, result.RequeueAfter)
+			require.NotNil(t, f.runner(), "the runner should be held")
+
+			// The listener publishes its next desired state.
+			set := new(v1alpha1.EphemeralRunnerSet)
+			require.NoError(t, f.c.Get(t.Context(), client.ObjectKeyFromObject(f.set), set))
+			set.Spec.PatchID++
+			require.NoError(t, f.c.Update(t.Context(), set))
+
+			_, err = f.reconcileSet()
+			require.NoError(t, err)
+			var runners v1alpha1.EphemeralRunnerList
+			require.NoError(t, f.c.List(t.Context(), &runners, client.InNamespace(f.set.Namespace)))
+			if tc.replaced {
+				require.Len(t, runners.Items, 2, "a runner that released its registration should be replaced while its pod shuts down")
+			} else {
+				require.Len(t, runners.Items, 1, "a runner that still holds its registration must keep its place")
+			}
+		})
+	}
+}
+
 func TestRunnerOfLivePodIsNotRemovedFromTheService(t *testing.T) {
 	f := newUnrecordedRunnerIDFixture(t, 0)
 	f.reply = nil
