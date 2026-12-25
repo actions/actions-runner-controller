@@ -254,6 +254,7 @@ func (r *EphemeralRunnerSetReconciler) Reconcile(ctx context.Context, req ctrl.R
 		"finished", len(ephemeralRunnersByState.finished),
 		"failed", len(ephemeralRunnersByState.failed),
 		"deleting", len(ephemeralRunnersByState.deleting),
+		"releasing", len(ephemeralRunnersByState.releasing),
 	)
 
 	// Runners that reported Outdated against a runner spec that has since been
@@ -337,9 +338,11 @@ func (r *EphemeralRunnerSetReconciler) Reconcile(ctx context.Context, req ctrl.R
 
 		// Runners that are being deleted still exist and still hold their
 		// registration, so counting only the live ones would let the controller
-		// create replacements for runners that have not gone away yet.
+		// create replacements for runners that have not gone away yet. Runners
+		// that released their registration and only wait for their pods are
+		// not counted: they can never take a job again.
 		scaleUpTotal := total + len(ephemeralRunnersByState.deleting)
-		log.Info("Scaling comparison", "current", total, "deleting", len(ephemeralRunnersByState.deleting), "desired", ephemeralRunnerSet.Spec.Replicas)
+		log.Info("Scaling comparison", "current", total, "deleting", len(ephemeralRunnersByState.deleting), "releasing", len(ephemeralRunnersByState.releasing), "desired", ephemeralRunnerSet.Spec.Replicas)
 		switch {
 		case scaleUpTotal < ephemeralRunnerSet.Spec.Replicas: // Handle scale up
 			// The gap below Spec.Replicas is the one the cleanup above opened for
@@ -788,6 +791,7 @@ func (r *EphemeralRunnerSetReconciler) cleanUpEphemeralRunners(ctx context.Conte
 		"finished", len(ephemeralRunnerState.finished),
 		"failed", len(ephemeralRunnerState.failed),
 		"deleting", len(ephemeralRunnerState.deleting),
+		"releasing", len(ephemeralRunnerState.releasing),
 		"outdated", len(ephemeralRunnerState.outdated),
 	)
 
@@ -1290,6 +1294,10 @@ type ephemeralRunnersByState struct {
 	finished []*v1alpha1.EphemeralRunner
 	failed   []*v1alpha1.EphemeralRunner
 	deleting []*v1alpha1.EphemeralRunner
+	// releasing holds runners being deleted that have already released their
+	// registration and only wait for their pods to go away. They can never take
+	// a job again, so unlike deleting they do not hold a place in the set.
+	releasing []*v1alpha1.EphemeralRunner
 	// outdated holds runners that reported Outdated against the runner spec that
 	// is currently applied. They are evidence that the current spec is still
 	// rejected by the service, so they drive the set into the Outdated phase.
@@ -1320,7 +1328,11 @@ func newEphemeralRunnersByStates(ephemeralRunnerList *v1alpha1.EphemeralRunnerLi
 			ephemeralRunnerState.latestPatchID = patchID
 		}
 		if !r.DeletionTimestamp.IsZero() {
-			ephemeralRunnerState.deleting = append(ephemeralRunnerState.deleting, r)
+			if controllerutil.ContainsFinalizer(r, ephemeralRunnerActionsFinalizerName) {
+				ephemeralRunnerState.deleting = append(ephemeralRunnerState.deleting, r)
+			} else {
+				ephemeralRunnerState.releasing = append(ephemeralRunnerState.releasing, r)
+			}
 			continue
 		}
 
