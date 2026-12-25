@@ -109,11 +109,12 @@ func ephemeralRunnerPredicate() predicate.Predicate {
 // ephemeralRunnerOwnedPodPredicate filters updates of the pod owned by an
 // EphemeralRunner.
 //
-// The EphemeralRunner reconciler reads the pod UID, its deletion timestamp, the
-// pod phase, reason and message, the container and init container statuses, and
-// the Ready condition. It never reads the pod spec or the remaining status
-// fields, which is where most pod updates land: assigned IPs, the node the pod
-// was scheduled on, start time and the conditions other than Ready.
+// The EphemeralRunner reconciler reads the pod UID, its deletion timestamp and
+// grace period, the pod phase, reason and message, the container and init
+// container statuses, and the Ready condition. Off the spec it reads only the
+// node name, and only once the pod is being deleted, when binding is no longer
+// allowed. It never reads the remaining status fields, which is where most pod
+// updates land: assigned IPs, start time and the conditions other than Ready.
 func ephemeralRunnerOwnedPodPredicate() predicate.Predicate {
 	return predicate.Funcs{
 		UpdateFunc: func(e event.UpdateEvent) bool {

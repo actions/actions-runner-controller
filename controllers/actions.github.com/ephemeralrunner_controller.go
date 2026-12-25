@@ -49,7 +49,9 @@ const (
 
 	// busyRunnerRequeueInterval is how long a runner being deleted while its
 	// pod is still executing a job waits before the service is asked again.
-	busyRunnerRequeueInterval = 30 * time.Second
+	busyRunnerRequeueInterval     = 30 * time.Second
+	podDeletionRecheckInterval    = 5 * time.Second
+	removedRunnerPodUIDAnnotation = "actions.github.com/removed-runner-pod-uid"
 )
 
 // EphemeralRunnerReconciler reconciles a EphemeralRunner object
@@ -133,7 +135,7 @@ func (r *EphemeralRunnerReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 
 		deferredActionsFinalizer := false
-		var stuckPod *corev1.Pod
+		var checkedPod *corev1.Pod
 		if controllerutil.ContainsFinalizer(&ephemeralRunner, ephemeralRunnerActionsFinalizerName) {
 			// This finalizer exists to release the runner's registration with the
 			// Actions service. There are two ways that happens.
@@ -177,8 +179,10 @@ func (r *EphemeralRunnerReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 				runnerID = id
 
 				if runnerID != 0 {
-					removed, pod, err := r.removeRunnerOfLivePod(ctx, &ephemeralRunner, runnerID, getActionsClient, log)
+					removed, pod, wait, err := r.removeRunnerOfLivePod(ctx, &ephemeralRunner, runnerID, getActionsClient, log)
 					switch {
+					case wait > 0:
+						return ctrl.Result{RequeueAfter: wait}, nil
 					case errors.Is(err, scaleset.JobStillRunningError):
 						log.Info("Runner is still running a job, keeping its pod", "runnerId", runnerID, "requeueAfter", busyRunnerRequeueInterval)
 						return ctrl.Result{RequeueAfter: busyRunnerRequeueInterval}, nil
@@ -187,9 +191,7 @@ func (r *EphemeralRunnerReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 						return ctrl.Result{}, err
 					case removed:
 						runnerID = 0
-						// The runner can no longer run a job, so its pod can be
-						// force deleted if a lost node holds it past its deadline.
-						stuckPod = pod
+						checkedPod = pod
 					}
 				}
 			}
@@ -223,19 +225,32 @@ func (r *EphemeralRunnerReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 
 		log.Info("Finalizing ephemeral runner")
-		err := r.cleanupResources(ctx, &ephemeralRunner, stuckPod, log)
-		if err != nil {
-			log.Error(err, "Failed to clean up ephemeral runner owned resources")
-			return ctrl.Result{}, err
+		pending, err := r.cleanupResources(ctx, &ephemeralRunner, checkedPod, log)
+		if errors.Is(err, scaleset.JobStillRunningError) {
+			return ctrl.Result{RequeueAfter: busyRunnerRequeueInterval}, nil
+		}
+		if err == nil && ephemeralRunner.HasContainerHookConfigured() {
+			log.Info("Runner has container hook configured, cleaning up container hook resources")
+			var linkedPending time.Duration
+			linkedPending, err = r.cleanupContainerHooksResources(ctx, &ephemeralRunner, log)
+			pending = nextPodCleanup(pending, linkedPending)
 		}
 
-		if ephemeralRunner.HasContainerHookConfigured() {
-			log.Info("Runner has container hook configured, cleaning up container hook resources")
-			err = r.cleanupContainerHooksResources(ctx, &ephemeralRunner, log)
+		if pending > 0 || err != nil {
+			if deferredActionsFinalizer {
+				// Remember the specific pod we checked, not a later pod with the same name.
+				if checkedPod != nil && checkedPod.UID != "" {
+					rememberRemovedRunnerPod(runner.Mutate(), checkedPod)
+				}
+				if patchErr := r.Patch(ctx, &ephemeralRunner, runner.MergeFrom()); client.IgnoreNotFound(patchErr) != nil {
+					return ctrl.Result{}, errors.Join(err, fmt.Errorf("failed to persist runner registration release: %w", patchErr))
+				}
+			}
 			if err != nil {
-				log.Error(err, "Failed to clean up container hooks resources")
+				log.Error(err, "Failed to clean up ephemeral runner owned resources")
 				return ctrl.Result{}, err
 			}
+			return ctrl.Result{RequeueAfter: pending}, nil
 		}
 
 		log.Info("Removing finalizer")
@@ -275,7 +290,10 @@ func (r *EphemeralRunnerReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			}
 		}
 
-		err := r.cleanupResources(ctx, &ephemeralRunner, nil, log)
+		pending, err := r.cleanupResources(ctx, &ephemeralRunner, nil, log)
+		if errors.Is(err, scaleset.JobStillRunningError) {
+			return ctrl.Result{RequeueAfter: busyRunnerRequeueInterval}, nil
+		}
 		if err != nil {
 			log.Error(err, "Failed to clean up ephemeral runner owned resources")
 			return ctrl.Result{}, err
@@ -284,7 +302,7 @@ func (r *EphemeralRunnerReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		// Stop reconciling on this object.
 		// The EphemeralRunnerSet is responsible for cleaning it up.
 		log.Info("EphemeralRunner has already finished. Stopping reconciliation and waiting for EphemeralRunnerSet to clean it up", "phase", ephemeralRunner.Status.Phase)
-		return ctrl.Result{}, nil
+		return ctrl.Result{RequeueAfter: pending}, nil
 	}
 
 	missingFinalizers := !controllerutil.ContainsFinalizer(&ephemeralRunner, ephemeralRunnerFinalizerName) ||
@@ -459,10 +477,11 @@ func (r *EphemeralRunnerReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	// it the runner is deleted: its finalizer keeps the runner while the service
 	// reports it running a job, and removes the pod once it is released.
 	untilDeadline, terminating := untilPodDeletionDeadline(pod)
-	if terminating && untilDeadline <= 0 {
+	if terminating && untilDeadline <= 0 && (cs == nil || cs.State.Terminated == nil) {
 		log.Info("Runner pod is stuck terminating past its deletion deadline, deleting the ephemeral runner", "deletionTimestamp", pod.DeletionTimestamp, "nodeName", pod.Spec.NodeName)
 		return ctrl.Result{}, client.IgnoreNotFound(r.Delete(ctx, &ephemeralRunner))
 	}
+	untilDeadline = max(0, untilDeadline)
 
 	switch {
 	case pod.Status.Phase == corev1.PodFailed: // All containers are stopped
@@ -476,7 +495,7 @@ func (r *EphemeralRunnerReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		// Therefore, we should try to restart it.
 		if cs == nil || cs.State.Terminated == nil {
 			log.Info("Runner container does not have state set, deleting pod as failed so it can be restarted")
-			return ctrl.Result{RequeueAfter: untilDeadline}, r.deleteEphemeralRunnerOrPod(ctx, &ephemeralRunner, pod, log)
+			return r.deleteEphemeralRunnerOrPod(ctx, &ephemeralRunner, pod, log)
 		}
 
 		switch cs.State.Terminated.ExitCode {
@@ -508,14 +527,14 @@ func (r *EphemeralRunnerReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			"Ephemeral runner container has failed, and runner container termination exit code is non-zero",
 			"containerTerminatedState", cs.State.Terminated,
 		)
-		return ctrl.Result{}, r.deleteEphemeralRunnerOrPod(ctx, &ephemeralRunner, pod, log)
+		return r.deleteEphemeralRunnerOrPod(ctx, &ephemeralRunner, pod, log)
 
 	case initContainerFailed(pod):
 		log.Info(
 			"Pod has a failed init container, deleting pod as failed so it can be restarted",
 			"initContainerStatuses", pod.Status.InitContainerStatuses,
 		)
-		return ctrl.Result{RequeueAfter: untilDeadline}, r.deleteEphemeralRunnerOrPod(ctx, &ephemeralRunner, pod, log)
+		return r.deleteEphemeralRunnerOrPod(ctx, &ephemeralRunner, pod, log)
 
 	case cs == nil:
 		// starting, no container state yet
@@ -539,7 +558,7 @@ func (r *EphemeralRunnerReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 
 	case cs.State.Terminated.ExitCode != 0: // failed
 		log.Info("Ephemeral runner container failed", "exitCode", cs.State.Terminated.ExitCode)
-		return ctrl.Result{}, r.deleteEphemeralRunnerOrPod(ctx, &ephemeralRunner, pod, log)
+		return r.deleteEphemeralRunnerOrPod(ctx, &ephemeralRunner, pod, log)
 
 	default: // succeeded
 		log.Info("Ephemeral runner has finished successfully, deleting ephemeral runner", "exitCode", cs.State.Terminated.ExitCode)
@@ -555,7 +574,7 @@ func (r *EphemeralRunnerReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	}
 }
 
-func (r *EphemeralRunnerReconciler) deleteEphemeralRunnerOrPod(ctx context.Context, ephemeralRunner *v1alpha1.EphemeralRunner, pod *corev1.Pod, log logr.Logger) error {
+func (r *EphemeralRunnerReconciler) deleteEphemeralRunnerOrPod(ctx context.Context, ephemeralRunner *v1alpha1.EphemeralRunner, pod *corev1.Pod, log logr.Logger) (ctrl.Result, error) {
 	if ephemeralRunner.HasJob() {
 		log.Error(
 			errors.New("ephemeral runner has a job assigned, but the pod has failed"),
@@ -564,64 +583,51 @@ func (r *EphemeralRunnerReconciler) deleteEphemeralRunnerOrPod(ctx context.Conte
 		log.Info("Deleting the ephemeral runner that has a job assigned but the pod has failed")
 		if err := r.Delete(ctx, ephemeralRunner); err != nil {
 			log.Error(err, "Failed to delete the ephemeral runner that has a job assigned but the pod has failed")
-			return err
+			return ctrl.Result{}, err
 		}
 
 		// The runner is gone, and its pod failed with a job assigned, so the
 		// registration is still held. The delete above runs the finalizer, which
 		// queues its removal.
 		log.Info("Deleted the ephemeral runner that has a job assigned but the pod has failed")
-		return nil
+		return ctrl.Result{}, nil
 	}
 
-	if err := r.deletePodAsFailed(ctx, ephemeralRunner, pod, log); err != nil {
+	wait, err := r.deletePodAsFailed(ctx, ephemeralRunner, pod, log)
+	if err != nil {
 		log.Error(err, "Failed to delete runner pod on failure")
-		return err
 	}
-
-	return nil
+	return ctrl.Result{RequeueAfter: wait}, err
 }
 
-func (r *EphemeralRunnerReconciler) cleanupResources(ctx context.Context, ephemeralRunner *v1alpha1.EphemeralRunner, stuckPod *corev1.Pod, log logr.Logger) error {
+func (r *EphemeralRunnerReconciler) cleanupResources(ctx context.Context, ephemeralRunner *v1alpha1.EphemeralRunner, checkedPod *corev1.Pod, log logr.Logger) (time.Duration, error) {
 	log.Info("Cleaning up the runner pod")
-	pod := new(corev1.Pod)
-	err := r.Get(ctx, types.NamespacedName{Namespace: ephemeralRunner.Namespace, Name: ephemeralRunner.Name}, pod)
-	switch {
-	case stuckPod != nil:
-		// The pod checked when the runner was removed, pinned to its UID. The
-		// cached pod is no newer, and is not deleted by name, which could hit a
-		// replacement. Only drops the API object: a kubelet that comes back finds
-		// the pod gone and kills whatever is left of it.
-		log.Info("Force deleting the runner pod stuck terminating past its deletion deadline", "nodeName", stuckPod.Spec.NodeName)
-		uid := stuckPod.UID
-		if err := r.Delete(ctx, stuckPod, client.GracePeriodSeconds(0), client.Preconditions{UID: &uid}); err != nil && !kerrors.IsNotFound(err) && !kerrors.IsConflict(err) {
-			return fmt.Errorf("failed to force delete pod: %w", err)
-		}
-	case err == nil:
-		if pod.DeletionTimestamp.IsZero() {
-			log.Info("Deleting the runner pod")
-			if err := r.Delete(ctx, pod, r.deletePodOptions(pod)...); err != nil && !kerrors.IsNotFound(err) {
-				return fmt.Errorf("failed to delete pod: %w", err)
+	pod := checkedPod
+	if pod == nil {
+		pod = new(corev1.Pod)
+		if err := r.Get(ctx, client.ObjectKeyFromObject(ephemeralRunner), pod); err != nil {
+			if !kerrors.IsNotFound(err) {
+				return 0, err
 			}
-			log.Info("Deleted the runner pod")
-		} else {
-			log.Info("Pod contains deletion timestamp")
+			pod = nil
 		}
-	case kerrors.IsNotFound(err):
-		log.Info("Runner pod is deleted")
-	default:
-		return err
+	}
+	if pod != nil {
+		pending, err := r.cleanupRunnerPod(ctx, ephemeralRunner, pod, checkedPod != nil, log)
+		if err != nil || pending > 0 {
+			return pending, err
+		}
 	}
 
 	log.Info("Cleaning up the runner jitconfig secret")
 	secret := new(corev1.Secret)
-	err = r.Get(ctx, types.NamespacedName{Namespace: ephemeralRunner.Namespace, Name: ephemeralRunner.Name}, secret)
+	err := r.Get(ctx, client.ObjectKeyFromObject(ephemeralRunner), secret)
 	switch {
 	case err == nil:
 		if secret.DeletionTimestamp.IsZero() {
 			log.Info("Deleting the jitconfig secret")
 			if err := r.Delete(ctx, secret); err != nil && !kerrors.IsNotFound(err) {
-				return fmt.Errorf("failed to delete secret: %w", err)
+				return 0, fmt.Errorf("failed to delete secret: %w", err)
 			}
 			log.Info("Deleted jitconfig secret")
 		} else {
@@ -630,28 +636,119 @@ func (r *EphemeralRunnerReconciler) cleanupResources(ctx context.Context, epheme
 	case kerrors.IsNotFound(err):
 		log.Info("Runner jitconfig secret is deleted")
 	default:
-		return err
+		return 0, err
 	}
 
-	return nil
+	return 0, nil
 }
 
-func (r *EphemeralRunnerReconciler) cleanupContainerHooksResources(ctx context.Context, ephemeralRunner *v1alpha1.EphemeralRunner, log logr.Logger) error {
-	log.Info("Cleaning up runner linked pods")
-	var errs []error
-	if err := r.cleanupRunnerLinkedPods(ctx, ephemeralRunner, log); err != nil {
-		errs = append(errs, err)
+func (r *EphemeralRunnerReconciler) cleanupRunnerPod(ctx context.Context, runner *v1alpha1.EphemeralRunner, pod *corev1.Pod, checked bool, log logr.Logger) (time.Duration, error) {
+	if wait, terminating := untilPodDeletionDeadline(pod); terminating && !checked {
+		if wait > 0 {
+			return wait, nil
+		}
+		// Force deletion must use the current pod, not stale container status.
+		if r.APIReader == nil {
+			return 0, errors.New("APIReader is not configured, cannot confirm the runner pod state")
+		}
+		current := new(corev1.Pod)
+		if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(pod), current); err != nil {
+			return 0, client.IgnoreNotFound(err)
+		}
+		if current.UID != pod.UID {
+			return 0, nil
+		}
+		pod = current
+		wait, terminating := untilPodDeletionDeadline(pod)
+		if wait > 0 {
+			return wait, nil
+		}
+		if terminating &&
+			!runnerSelfDeregistered(runner) && !runnerContainerStopped(pod) &&
+			(pod.UID == "" || runner.Annotations[removedRunnerPodUIDAnnotation] != string(pod.UID)) {
+			if runner.DeletionTimestamp.IsZero() && !runner.IsDone() {
+				return podDeletionRecheckInterval, nil
+			}
+			// A missing registration finalizer can also mean removal was queued.
+			getActionsClient := sync.OnceValues(func() (multiclient.Client, error) {
+				return r.GetActionsService(ctx, runner)
+			})
+			id, err := r.registeredRunnerID(ctx, runner, getActionsClient, log)
+			if err != nil {
+				return 0, err
+			}
+			if id != 0 {
+				if err := removeRunnerRegistration(ctx, id, getActionsClient, log); err != nil {
+					return 0, err
+				}
+				if pod.UID != "" {
+					original := runner.DeepCopy()
+					rememberRemovedRunnerPod(runner, pod)
+					if err := r.Patch(ctx, runner, client.MergeFrom(original)); err != nil {
+						return 0, client.IgnoreNotFound(err)
+					}
+				}
+			}
+		}
 	}
+	return r.cleanupPod(ctx, pod, log)
+}
+
+func rememberRemovedRunnerPod(runner *v1alpha1.EphemeralRunner, pod *corev1.Pod) {
+	if runner.Annotations == nil {
+		runner.Annotations = make(map[string]string)
+	}
+	runner.Annotations[removedRunnerPodUIDAnnotation] = string(pod.UID)
+}
+
+func (r *EphemeralRunnerReconciler) cleanupPod(ctx context.Context, pod *corev1.Pod, log logr.Logger) (time.Duration, error) {
+	if pod.DeletionTimestamp.IsZero() {
+		opts := r.deletePodOptions(pod)
+		waitForDeletion := pod.Spec.NodeName != "" && (len(opts) == 0 || r.TerminatedPodGracePeriodSeconds != 0)
+		if len(opts) == 0 && pod.UID != "" {
+			uid := pod.UID
+			opts = append(opts, client.Preconditions{UID: &uid})
+		}
+		if err := r.Delete(ctx, pod, opts...); err != nil {
+			if kerrors.IsConflict(err) {
+				return 0, nil
+			}
+			return 0, client.IgnoreNotFound(err)
+		}
+		if waitForDeletion {
+			return podDeletionRecheckInterval, nil
+		}
+		return 0, nil
+	}
+	wait, terminating := untilPodDeletionDeadline(pod)
+	if !terminating || wait > 0 {
+		return wait, nil
+	}
+	log.Info("Force deleting pod stuck terminating past its deletion deadline", "pod", pod.Name, "nodeName", pod.Spec.NodeName)
+	uid := pod.UID
+	err := r.Delete(ctx, pod, client.GracePeriodSeconds(0), client.Preconditions{UID: &uid})
+	if kerrors.IsConflict(err) {
+		return 0, nil
+	}
+	return 0, client.IgnoreNotFound(err)
+}
+
+func nextPodCleanup(current, next time.Duration) time.Duration {
+	if current == 0 || next > 0 && next < current {
+		return next
+	}
+	return current
+}
+
+func (r *EphemeralRunnerReconciler) cleanupContainerHooksResources(ctx context.Context, ephemeralRunner *v1alpha1.EphemeralRunner, log logr.Logger) (time.Duration, error) {
+	log.Info("Cleaning up runner linked pods")
+	pending, podErr := r.cleanupRunnerLinkedPods(ctx, ephemeralRunner, log)
 
 	log.Info("Cleaning up runner linked secrets")
-	if err := r.cleanupRunnerLinkedSecrets(ctx, ephemeralRunner, log); err != nil {
-		errs = append(errs, err)
-	}
-
-	return errors.Join(errs...)
+	return pending, errors.Join(podErr, r.cleanupRunnerLinkedSecrets(ctx, ephemeralRunner, log))
 }
 
-func (r *EphemeralRunnerReconciler) cleanupRunnerLinkedPods(ctx context.Context, ephemeralRunner *v1alpha1.EphemeralRunner, log logr.Logger) error {
+func (r *EphemeralRunnerReconciler) cleanupRunnerLinkedPods(ctx context.Context, ephemeralRunner *v1alpha1.EphemeralRunner, log logr.Logger) (time.Duration, error) {
 	runnerLinedLabels := client.MatchingLabels(
 		map[string]string{
 			"runner-pod": ephemeralRunner.Name,
@@ -659,30 +756,28 @@ func (r *EphemeralRunnerReconciler) cleanupRunnerLinkedPods(ctx context.Context,
 	)
 	var runnerLinkedPodList corev1.PodList
 	if err := r.List(ctx, &runnerLinkedPodList, client.InNamespace(ephemeralRunner.Namespace), runnerLinedLabels); err != nil {
-		return fmt.Errorf("failed to list runner-linked pods: %w", err)
+		return 0, fmt.Errorf("failed to list runner-linked pods: %w", err)
 	}
 
 	if len(runnerLinkedPodList.Items) == 0 {
 		log.Info("Runner-linked pods are deleted")
-		return nil
+		return 0, nil
 	}
 
 	log.Info("Deleting container hooks runner-linked pods", "count", len(runnerLinkedPodList.Items))
 
 	var errs []error
+	var pending time.Duration
 	for i := range runnerLinkedPodList.Items {
 		linkedPod := &runnerLinkedPodList.Items[i]
-		if !linkedPod.DeletionTimestamp.IsZero() {
-			continue
-		}
-
-		log.Info("Deleting container hooks runner-linked pod", "name", linkedPod.Name)
-		if err := r.Delete(ctx, linkedPod, r.deletePodOptions(linkedPod)...); err != nil && !kerrors.IsNotFound(err) {
+		wait, err := r.cleanupPod(ctx, linkedPod, log)
+		if err != nil {
 			errs = append(errs, fmt.Errorf("failed to delete runner linked pod %q: %w", linkedPod.Name, err))
 		}
+		pending = nextPodCleanup(pending, wait)
 	}
 
-	return errors.Join(errs...)
+	return pending, errors.Join(errs...)
 }
 
 func (r *EphemeralRunnerReconciler) cleanupRunnerLinkedSecrets(ctx context.Context, ephemeralRunner *v1alpha1.EphemeralRunner, log logr.Logger) error {
@@ -831,11 +926,24 @@ func (r *EphemeralRunnerReconciler) markAsSucceeded(ctx context.Context, ephemer
 // It should not be responsible for setting the status to Failed.
 //
 // It should be called by deleteEphemeralRunnerOrPod which is responsible for deciding whether to delete the EphemeralRunner or just the Pod.
-func (r *EphemeralRunnerReconciler) deletePodAsFailed(ctx context.Context, ephemeralRunner *v1alpha1.EphemeralRunner, pod *corev1.Pod, log logr.Logger) error {
+func (r *EphemeralRunnerReconciler) deletePodAsFailed(ctx context.Context, ephemeralRunner *v1alpha1.EphemeralRunner, pod *corev1.Pod, log logr.Logger) (time.Duration, error) {
+	deadline, _ := untilPodDeletionDeadline(pod)
+	wait := max(0, deadline)
 	if pod.DeletionTimestamp.IsZero() {
 		log.Info("Deleting the ephemeral runner pod", "podId", pod.UID)
 		if err := r.Delete(ctx, pod, r.deletePodOptions(pod)...); err != nil && !kerrors.IsNotFound(err) {
-			return fmt.Errorf("failed to delete pod with status failed: %w", err)
+			return 0, fmt.Errorf("failed to delete pod with status failed: %w", err)
+		}
+	} else {
+		if runnerContainerStopped(pod) {
+			var err error
+			wait, err = r.cleanupRunnerPod(ctx, ephemeralRunner, pod, false, log)
+			if err != nil {
+				return 0, fmt.Errorf("failed to clean up failed pod: %w", err)
+			}
+		}
+		if _, recorded := ephemeralRunner.Status.Failures[string(pod.UID)]; recorded {
+			return wait, nil
 		}
 	}
 
@@ -850,11 +958,11 @@ func (r *EphemeralRunnerReconciler) deletePodAsFailed(ctx context.Context, ephem
 	ephemeralRunner.Status.Message = pod.Status.Message
 
 	if err := r.Status().Patch(ctx, ephemeralRunner, client.MergeFrom(original)); err != nil {
-		return fmt.Errorf("failed to update ephemeral runner status with failure count: %w", err)
+		return 0, fmt.Errorf("failed to update ephemeral runner status with failure count: %w", err)
 	}
 
 	log.Info("EphemeralRunner pod is deleted and status is updated with failure count")
-	return nil
+	return wait, nil
 }
 
 func (r *EphemeralRunnerReconciler) createRunnerJitConfig(ctx context.Context, ephemeralRunner *v1alpha1.EphemeralRunner, log logr.Logger) (*scaleset.RunnerScaleSetJitRunnerConfig, error) {
@@ -1213,12 +1321,12 @@ func runnerIDFromJITSecret(secret *corev1.Secret) (int, error) {
 //
 // The service refuses to remove a runner that is executing a job, and that
 // refusal is returned as scaleset.JobStillRunningError so the pod can be kept.
-// Nothing here waits on the service when the pod is gone, being deleted, or
-// has nothing left running, unless the pod is stuck terminating, which is
-// returned so it can be force deleted once the runner is removed.
-func (r *EphemeralRunnerReconciler) removeRunnerOfLivePod(ctx context.Context, ephemeralRunner *v1alpha1.EphemeralRunner, runnerID int, getActionsClient func() (multiclient.Client, error), log logr.Logger) (removed bool, stuckPod *corev1.Pod, err error) {
+// A bound pod being deleted without a reported runner exit is checked again
+// after its deadline. The returned pod identifies the instance checked before
+// removal, so cleanup cannot use a different pod from the cache instead.
+func (r *EphemeralRunnerReconciler) removeRunnerOfLivePod(ctx context.Context, ephemeralRunner *v1alpha1.EphemeralRunner, runnerID int, getActionsClient func() (multiclient.Client, error), log logr.Logger) (bool, *corev1.Pod, time.Duration, error) {
 	if r.APIReader == nil {
-		return false, nil, errors.New("APIReader is not configured, cannot confirm the runner pod state without reading through the cache")
+		return false, nil, 0, errors.New("APIReader is not configured, cannot confirm the runner pod state")
 	}
 
 	// The cache can miss a newly created pod or still show its terminated
@@ -1226,32 +1334,40 @@ func (r *EphemeralRunnerReconciler) removeRunnerOfLivePod(ctx context.Context, e
 	pod := new(corev1.Pod)
 	if err := r.APIReader.Get(ctx, types.NamespacedName{Namespace: ephemeralRunner.Namespace, Name: ephemeralRunner.Name}, pod); err != nil {
 		if kerrors.IsNotFound(err) {
-			return false, nil, nil
+			return false, nil, 0, nil
 		}
-		return false, nil, fmt.Errorf("failed to get the runner pod: %w", err)
+		return false, nil, 0, fmt.Errorf("failed to get the runner pod: %w", err)
 	}
 
 	untilDeadline, terminating := untilPodDeletionDeadline(pod)
-	if terminating && untilDeadline <= 0 {
-		stuckPod = pod
-	}
-	if stuckPod == nil && (!pod.DeletionTimestamp.IsZero() || podTerminated(pod)) {
-		return false, nil, nil
+	if terminating && !runnerContainerStopped(pod) {
+		if untilDeadline > 0 {
+			return false, nil, untilDeadline, nil
+		}
+	} else if !pod.DeletionTimestamp.IsZero() || podTerminated(pod) {
+		return false, nil, 0, nil
 	}
 
+	if err := removeRunnerRegistration(ctx, runnerID, getActionsClient, log); err != nil {
+		return false, nil, 0, err
+	}
+	return true, pod, 0, nil
+}
+
+func removeRunnerRegistration(ctx context.Context, runnerID int, getActionsClient func() (multiclient.Client, error), log logr.Logger) error {
 	actionsClient, err := getActionsClient()
 	if err != nil {
-		return false, nil, fmt.Errorf("failed to get actions client: %w", err)
+		return fmt.Errorf("failed to get actions client: %w", err)
 	}
 
 	if err := actionsClient.RemoveRunner(ctx, int64(runnerID)); err != nil {
 		if !errors.Is(err, scaleset.RunnerNotFoundError) && !errors.Is(err, scaleset.NotFoundError) {
-			return false, nil, err
+			return err
 		}
 		log.Info("Runner is already removed from the service", "runnerId", runnerID)
 	}
 
-	return true, stuckPod, nil
+	return nil
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -1394,15 +1510,17 @@ func runnerContainerStatus(pod *corev1.Pod) *corev1.ContainerStatus {
 // variable so tests can drop it.
 var podDeletionDeadlineMargin = 30 * time.Second
 
-// untilPodDeletionDeadline reports whether a pod is being deleted on a node
-// without its runner reporting that it stopped, and how long until its
-// deletion deadline. Only a kubelet holds a pod past it, and on a lost node it
-// never lets go.
+func runnerContainerStopped(pod *corev1.Pod) bool {
+	cs := runnerContainerStatus(pod)
+	return cs != nil && cs.State.Terminated != nil
+}
+
+// untilPodDeletionDeadline excludes unbound pods and pods held only by finalizers.
 func untilPodDeletionDeadline(pod *corev1.Pod) (time.Duration, bool) {
 	if pod.DeletionTimestamp.IsZero() || pod.Spec.NodeName == "" {
 		return 0, false
 	}
-	if cs := runnerContainerStatus(pod); cs != nil && cs.State.Terminated != nil {
+	if pod.DeletionGracePeriodSeconds != nil && *pod.DeletionGracePeriodSeconds == 0 {
 		return 0, false
 	}
 	return time.Until(pod.DeletionTimestamp.Add(podDeletionDeadlineMargin)), true

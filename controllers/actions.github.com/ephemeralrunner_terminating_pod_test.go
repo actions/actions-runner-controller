@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/actions/actions-runner-controller/apis/actions.github.com/v1alpha1"
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
@@ -20,12 +21,15 @@ import (
 // a lost node. The fake API server puts the deadline at the time of deletion,
 // so the clock skew margin is dropped to put the pod past it.
 func (f *unrecordedRunnerIDFixture) holdPodTerminating() {
+	f.holdBoundPodTerminating(f.pod())
+}
+
+func (f *unrecordedRunnerIDFixture) holdBoundPodTerminating(pod *corev1.Pod) {
 	margin := podDeletionDeadlineMargin
 	podDeletionDeadlineMargin = 0
 	f.t.Cleanup(func() { podDeletionDeadlineMargin = margin })
 
 	ctx := f.t.Context()
-	pod := f.pod()
 	pod.UID = "runner-pod-uid"
 	pod.Spec.NodeName = "lost-node"
 	pod.Finalizers = append(pod.Finalizers, "test.actions.github.com/kubelet")
@@ -106,7 +110,7 @@ func TestRunnerOfStuckPodIsKeptUntilTheServiceReleasesIt(t *testing.T) {
 	}
 }
 
-func TestStuckPodIsForceDeletedOnRetryAfterAFailedForceDelete(t *testing.T) {
+func TestConfirmedReleaseSurvivesAFailedForceDelete(t *testing.T) {
 	f := newUnrecordedRunnerIDFixture(t, 0)
 	forced := f.recordForceDeletes(1)
 	_, err := f.reconcileRunner()
@@ -117,13 +121,112 @@ func TestStuckPodIsForceDeletedOnRetryAfterAFailedForceDelete(t *testing.T) {
 
 	_, err = f.reconcileRunner()
 	require.Error(t, err)
-	require.Contains(t, f.runner().Finalizers, ephemeralRunnerActionsFinalizerName, "the retry has to confirm the removal again")
+	require.NotContains(t, f.runner().Finalizers, ephemeralRunnerActionsFinalizerName)
 
 	_, err = f.reconcileRunner()
 	require.NoError(t, err)
 	require.Nil(t, f.runner())
 	require.Equal(t, 1, *forced)
+	require.Equal(t, []int64{unrecordedTestRunnerID}, f.removals)
 	require.Empty(t, f.queue.queued())
+}
+
+func TestSetReplacesRunnerWaitingOnlyForPodCleanup(t *testing.T) {
+	for name, reply := range map[string]error{"released": nil, "busy": errUnrecordedTestJobStillRunning} {
+		t.Run(name, func(t *testing.T) {
+			f := newUnrecordedRunnerIDFixture(t, 0)
+			_, err := f.reconcileRunner()
+			require.NoError(t, err)
+			pod := f.pod()
+			pod.UID = "runner-pod-uid"
+			pod.Spec.NodeName = "node"
+			pod.Finalizers = append(pod.Finalizers, "test.actions.github.com/kubelet")
+			require.NoError(t, f.c.Update(t.Context(), pod))
+
+			f.reply = reply
+			require.NoError(t, f.c.Delete(t.Context(), f.runner()))
+			result, err := f.reconcileRunner()
+			require.NoError(t, err)
+			require.Positive(t, result.RequeueAfter)
+			require.Contains(t, f.runner().Finalizers, ephemeralRunnerFinalizerName)
+
+			set := new(v1alpha1.EphemeralRunnerSet)
+			require.NoError(t, f.c.Get(t.Context(), client.ObjectKeyFromObject(f.set), set))
+			set.Spec.PatchID++
+			require.NoError(t, f.c.Update(t.Context(), set))
+			_, err = f.reconcileSet()
+			require.NoError(t, err)
+			var runners v1alpha1.EphemeralRunnerList
+			require.NoError(t, f.c.List(t.Context(), &runners, client.InNamespace(f.set.Namespace)))
+			if reply == nil {
+				require.Len(t, runners.Items, 2)
+			} else {
+				require.Len(t, runners.Items, 1)
+			}
+		})
+	}
+}
+
+func TestRunnerLinkedPodCleanupWaitsForDeadline(t *testing.T) {
+	f := newUnrecordedRunnerIDFixture(t, 0)
+	forced := f.recordForceDeletes(0)
+	ctx := t.Context()
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: "workflow", Namespace: f.runnerKey.Namespace,
+		Labels: map[string]string{"runner-pod": f.runnerKey.Name},
+	}}
+	require.NoError(t, f.c.Create(ctx, pod))
+	f.holdBoundPodTerminating(pod)
+	podDeletionDeadlineMargin = time.Hour
+
+	wait, err := f.runnerController.cleanupRunnerLinkedPods(ctx, f.runner(), logr.Discard())
+	require.NoError(t, err)
+	require.Greater(t, wait, 59*time.Minute)
+	require.Zero(t, *forced)
+
+	podDeletionDeadlineMargin = 0
+	wait, err = f.runnerController.cleanupRunnerLinkedPods(ctx, f.runner(), logr.Discard())
+	require.NoError(t, err)
+	require.Zero(t, wait)
+	require.Equal(t, 1, *forced)
+}
+
+func TestCrashedAndFinishedRunnerPodsAreRecheckedAtDeadline(t *testing.T) {
+	for _, finished := range []bool{false, true} {
+		name := "crashed"
+		if finished {
+			name = "finished"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newUnrecordedRunnerIDFixture(t, 0)
+			forced := f.recordForceDeletes(0)
+			_, err := f.reconcileRunner()
+			require.NoError(t, err)
+			pod := f.pod()
+			pod.Status.ContainerStatuses[0].State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1}}
+			require.NoError(t, f.c.Status().Update(t.Context(), pod))
+			if finished {
+				runner := f.runner()
+				runner.Status.Phase = v1alpha1.EphemeralRunnerPhaseFailed
+				require.NoError(t, f.c.Status().Update(t.Context(), runner))
+			}
+			f.holdPodTerminating()
+			podDeletionDeadlineMargin = time.Hour
+			result, err := f.reconcileRunner()
+			require.NoError(t, err)
+			require.Greater(t, result.RequeueAfter, 59*time.Minute)
+			require.Zero(t, *forced)
+
+			podDeletionDeadlineMargin = 0
+			runner := f.runner()
+			runner.Status.Failures = nil
+			require.NoError(t, f.c.Status().Update(t.Context(), runner))
+			_, err = f.reconcileRunner()
+			require.NoError(t, err)
+			require.Equal(t, 1, *forced)
+			require.Empty(t, f.removals)
+		})
+	}
 }
 
 func TestRunnerOfTerminatingPodIsCheckedAgainWhenItsGracePeriodEnds(t *testing.T) {
