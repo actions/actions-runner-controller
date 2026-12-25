@@ -46,12 +46,11 @@ import (
 const (
 	ephemeralRunnerFinalizerName        = "ephemeralrunner.actions.github.com/finalizer"
 	ephemeralRunnerActionsFinalizerName = "ephemeralrunner.actions.github.com/runner-registration-finalizer"
-)
 
-// busyRunnerRequeueInterval is how long a runner the service reports as still
-// executing a job waits before the service is asked again, whether it is being
-// deleted or its pod is terminating. A variable so tests can shorten it.
-var busyRunnerRequeueInterval = 30 * time.Second
+	// busyRunnerRequeueInterval is how long a runner being deleted while its
+	// pod is still executing a job waits before the service is asked again.
+	busyRunnerRequeueInterval = 30 * time.Second
+)
 
 // EphemeralRunnerReconciler reconciles a EphemeralRunner object
 type EphemeralRunnerReconciler struct {
@@ -134,6 +133,7 @@ func (r *EphemeralRunnerReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 
 		deferredActionsFinalizer := false
+		forceDeletePod := false
 		if controllerutil.ContainsFinalizer(&ephemeralRunner, ephemeralRunnerActionsFinalizerName) {
 			// This finalizer exists to release the runner's registration with the
 			// Actions service. There are two ways that happens.
@@ -154,13 +154,11 @@ func (r *EphemeralRunnerReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			// before its ID was recorded as well as one deleted by hand.
 			//
 			// A pod with nothing left running cannot be executing a job, so for it,
-			// for a pod still within its grace period, which its kubelet is
-			// already stopping, and for a runner without a pod, the removal is
-			// handed to background workers instead, so that deleting the pod and
-			// the secret below is never held up by an external API. See
-			// RunnerUnregistrationQueue for what that costs. A pod stuck
-			// terminating past its grace period is treated as live: the cleanup
-			// force deletes it, and its node may still be running the job.
+			// and for a runner without a pod, the removal is handed to background
+			// workers instead, so that deleting the pod and the secret below is
+			// never held up by an external API. See RunnerUnregistrationQueue for
+			// what that costs. A pod a kubelet holds past its deletion deadline
+			// counts as live: its node may be lost while still running the job.
 			var runnerID int
 			if runnerSelfDeregistered(&ephemeralRunner) {
 				log.Info("Runner exited successfully after running a job and its registration was removed by the service, skipping its removal")
@@ -189,23 +187,9 @@ func (r *EphemeralRunnerReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 						return ctrl.Result{}, err
 					case removed:
 						runnerID = 0
-						if podStuck {
-							// Persisted before the cleanup below, which can fail
-							// after the stuck pod is force deleted, so that a retry
-							// never has to ask the service again.
-							if err := r.setRunnerRelease(ctx, &ephemeralRunner, runnerReleaseStateConfirmed, true); err != nil {
-								return ctrl.Result{}, err
-							}
-						} else {
-							// The pod can get stuck while this pass runs. Rides
-							// along with the finalizer patch, and keeps the
-							// cleanup below from asking again.
-							updated := runner.Mutate()
-							if updated.Annotations == nil {
-								updated.Annotations = make(map[string]string, 1)
-							}
-							updated.Annotations[AnnotationKeyRunnerRelease] = runnerReleaseStateConfirmed
-						}
+						// The runner can no longer run a job, so its pod can be
+						// force deleted if a lost node holds it past its deadline.
+						forceDeletePod = podStuck
 					}
 				}
 			}
@@ -239,13 +223,10 @@ func (r *EphemeralRunnerReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 
 		log.Info("Finalizing ephemeral runner")
-		busy, err := r.cleanupResources(ctx, &ephemeralRunner, log)
+		err := r.cleanupResources(ctx, &ephemeralRunner, forceDeletePod, log)
 		if err != nil {
 			log.Error(err, "Failed to clean up ephemeral runner owned resources")
 			return ctrl.Result{}, err
-		}
-		if busy {
-			return ctrl.Result{RequeueAfter: busyRunnerRequeueInterval}, nil
 		}
 
 		if ephemeralRunner.HasContainerHookConfigured() {
@@ -294,25 +275,16 @@ func (r *EphemeralRunnerReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			}
 		}
 
-		busy, err := r.cleanupResources(ctx, &ephemeralRunner, log)
+		err := r.cleanupResources(ctx, &ephemeralRunner, false, log)
 		if err != nil {
 			log.Error(err, "Failed to clean up ephemeral runner owned resources")
 			return ctrl.Result{}, err
-		}
-		if busy {
-			return ctrl.Result{RequeueAfter: busyRunnerRequeueInterval}, nil
 		}
 
 		// Stop reconciling on this object.
 		// The EphemeralRunnerSet is responsible for cleaning it up.
 		log.Info("EphemeralRunner has already finished. Stopping reconciliation and waiting for EphemeralRunnerSet to clean it up", "phase", ephemeralRunner.Status.Phase)
 		return ctrl.Result{}, nil
-	}
-
-	// Checked before anything that could give the runner a new pod, a new
-	// jitconfig or back its registration finalizer. See releaseRunner.
-	if runnerReleaseRequested(&ephemeralRunner) {
-		return r.releaseRunner(ctx, &ephemeralRunner, log)
 	}
 
 	missingFinalizers := !controllerutil.ContainsFinalizer(&ephemeralRunner, ephemeralRunnerFinalizerName) ||
@@ -481,28 +453,15 @@ func (r *EphemeralRunnerReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	}
 
 	cs := runnerContainerStatus(pod)
-
-	// A pod being deleted on a node, whose runner has not reported stopping, may
-	// be on a lost node, still executing a job. Only a kubelet holds a pod past
-	// its deadline, and nothing about such a pod changes to wake this reconciler
-	// again, so the pod is handled the usual way until then and checked again at
-	// the deadline. Past it, the pod's phase says nothing about the runner: the
-	// control plane moves a pod on a lost node to Failed without its containers
-	// ever reporting. So the runner is released before the phase is looked at. A
-	// pod not bound to a node is left to the usual path, which re-creates it once
-	// it is gone.
-	var untilPodDeletionDeadline time.Duration
-	if !pod.DeletionTimestamp.IsZero() && pod.Spec.NodeName != "" && !runnerContainerTerminated(pod) {
-		untilPodDeletionDeadline = time.Until(pod.DeletionTimestamp.Time)
-		if untilPodDeletionDeadline <= 0 {
-			if cs != nil {
-				if err := r.updateRunStatusFromPod(ctx, &ephemeralRunner, pod, initialRunnerID, initialRunnerName, log); err != nil {
-					log.Info("Failed to update ephemeral runner status. Requeue to not miss this event")
-					return ctrl.Result{}, err
-				}
-			}
-			return r.releaseRunnerOfTerminatingPod(ctx, &ephemeralRunner, pod, log)
-		}
+	// A pod a kubelet holds past its deletion deadline, without its runner
+	// reporting that it stopped, is on a lost node, whatever its phase says. No
+	// more events come for it, so it is checked again at the deadline, and past
+	// it the runner is deleted: its finalizer keeps the runner while the service
+	// reports it running a job, and removes the pod once it is released.
+	untilDeadline, terminating := untilPodDeletionDeadline(pod)
+	if terminating && untilDeadline <= 0 {
+		log.Info("Runner pod is stuck terminating past its deletion deadline, deleting the ephemeral runner", "deletionTimestamp", pod.DeletionTimestamp, "nodeName", pod.Spec.NodeName)
+		return ctrl.Result{}, client.IgnoreNotFound(r.Delete(ctx, &ephemeralRunner))
 	}
 
 	switch {
@@ -517,7 +476,7 @@ func (r *EphemeralRunnerReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		// Therefore, we should try to restart it.
 		if cs == nil || cs.State.Terminated == nil {
 			log.Info("Runner container does not have state set, deleting pod as failed so it can be restarted")
-			return ctrl.Result{RequeueAfter: untilPodDeletionDeadline}, r.deleteEphemeralRunnerOrPod(ctx, &ephemeralRunner, pod, log)
+			return ctrl.Result{RequeueAfter: untilDeadline}, r.deleteEphemeralRunnerOrPod(ctx, &ephemeralRunner, pod, log)
 		}
 
 		switch cs.State.Terminated.ExitCode {
@@ -556,12 +515,12 @@ func (r *EphemeralRunnerReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			"Pod has a failed init container, deleting pod as failed so it can be restarted",
 			"initContainerStatuses", pod.Status.InitContainerStatuses,
 		)
-		return ctrl.Result{RequeueAfter: untilPodDeletionDeadline}, r.deleteEphemeralRunnerOrPod(ctx, &ephemeralRunner, pod, log)
+		return ctrl.Result{RequeueAfter: untilDeadline}, r.deleteEphemeralRunnerOrPod(ctx, &ephemeralRunner, pod, log)
 
 	case cs == nil:
 		// starting, no container state yet
 		log.Info("Waiting for runner container status to be available")
-		return ctrl.Result{RequeueAfter: untilPodDeletionDeadline}, nil
+		return ctrl.Result{RequeueAfter: untilDeadline}, nil
 
 	case cs.State.Terminated == nil: // container is not terminated and pod phase is not failed, so runner is still running
 		log.Info("Runner container is still running; updating ephemeral runner status")
@@ -569,7 +528,7 @@ func (r *EphemeralRunnerReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			log.Info("Failed to update ephemeral runner status. Requeue to not miss this event")
 			return ctrl.Result{}, err
 		}
-		return ctrl.Result{RequeueAfter: untilPodDeletionDeadline}, nil
+		return ctrl.Result{RequeueAfter: untilDeadline}, nil
 
 	case cs.State.Terminated.ExitCode == 7: // outdated
 		if err := r.markAsOutdated(ctx, &ephemeralRunner, log); err != nil {
@@ -623,64 +582,33 @@ func (r *EphemeralRunnerReconciler) deleteEphemeralRunnerOrPod(ctx context.Conte
 	return nil
 }
 
-// cleanupResources deletes the runner's pod and jitconfig secret. It reports
-// busy, having deleted nothing, when the pod is stuck terminating and the
-// service says its runner is still executing a job.
-func (r *EphemeralRunnerReconciler) cleanupResources(ctx context.Context, ephemeralRunner *v1alpha1.EphemeralRunner, log logr.Logger) (bool, error) {
+func (r *EphemeralRunnerReconciler) cleanupResources(ctx context.Context, ephemeralRunner *v1alpha1.EphemeralRunner, forceDeletePod bool, log logr.Logger) error {
 	log.Info("Cleaning up the runner pod")
 	pod := new(corev1.Pod)
 	err := r.Get(ctx, types.NamespacedName{Namespace: ephemeralRunner.Namespace, Name: ephemeralRunner.Name}, pod)
 	switch {
 	case err == nil:
-		switch {
-		case pod.DeletionTimestamp.IsZero():
+		if pod.DeletionTimestamp.IsZero() {
 			log.Info("Deleting the runner pod")
 			if err := r.Delete(ctx, pod, r.deletePodOptions(pod)...); err != nil && !kerrors.IsNotFound(err) {
-				return false, fmt.Errorf("failed to delete pod: %w", err)
+				return fmt.Errorf("failed to delete pod: %w", err)
 			}
 			log.Info("Deleted the runner pod")
-		case podStuckTerminating(pod):
-			// Force deleting only drops the API object: a kubelet that comes back
-			// finds the pod gone and kills whatever is left of it. Until then a
-			// lost node may still be executing a job in it, so unless the runner
-			// container reported that it stopped, the service has to confirm the
-			// runner is removed first. A pod's phase is no proof: a pod on a lost
-			// node is moved to Failed without its containers ever reporting. That
-			// is checked here, right before the delete, rather than trusted to an
-			// earlier pass: the deadline can pass after that pass looked at the
-			// pod, and a retry no longer has the registration finalizer to tell
-			// it. Only a confirmed release is remembered, see releaseRunner.
-			if !runnerReleaseConfirmed(ephemeralRunner) && !runnerContainerTerminated(pod) && !runnerSelfDeregistered(ephemeralRunner) {
-				removed, err := r.removeRunnerOfStuckPod(ctx, ephemeralRunner, log)
-				if err != nil {
-					return false, err
-				}
-				if !removed {
-					log.Info("Runner pod is stuck terminating but the runner is still running a job, keeping the pod", "requeueAfter", busyRunnerRequeueInterval)
-					return true, nil
-				}
-				// Persisted before the force delete, which can fail, so that a
-				// retry never has to ask the service again.
-				if err := r.setRunnerRelease(ctx, ephemeralRunner, runnerReleaseStateConfirmed, false); err != nil {
-					return false, err
-				}
+		} else if forceDeletePod {
+			// Only drops the API object: a kubelet that comes back finds the pod
+			// gone and kills whatever is left of it.
+			log.Info("Force deleting the runner pod stuck terminating past its deletion deadline", "nodeName", pod.Spec.NodeName)
+			uid := pod.UID
+			if err := r.Delete(ctx, pod, client.GracePeriodSeconds(0), client.Preconditions{UID: &uid}); err != nil && !kerrors.IsNotFound(err) && !kerrors.IsConflict(err) {
+				return fmt.Errorf("failed to force delete pod: %w", err)
 			}
-			log.Info("Runner pod is still terminating past its deletion deadline, force deleting it", "deletionTimestamp", pod.DeletionTimestamp, "nodeName", pod.Spec.NodeName)
-			opts := []client.DeleteOption{client.GracePeriodSeconds(0)}
-			if pod.UID != "" {
-				uid := pod.UID
-				opts = append(opts, client.Preconditions{UID: &uid})
-			}
-			if err := r.Delete(ctx, pod, opts...); err != nil && !kerrors.IsNotFound(err) && !kerrors.IsConflict(err) {
-				return false, fmt.Errorf("failed to force delete pod: %w", err)
-			}
-		default:
+		} else {
 			log.Info("Pod contains deletion timestamp")
 		}
 	case kerrors.IsNotFound(err):
 		log.Info("Runner pod is deleted")
 	default:
-		return false, err
+		return err
 	}
 
 	log.Info("Cleaning up the runner jitconfig secret")
@@ -691,7 +619,7 @@ func (r *EphemeralRunnerReconciler) cleanupResources(ctx context.Context, epheme
 		if secret.DeletionTimestamp.IsZero() {
 			log.Info("Deleting the jitconfig secret")
 			if err := r.Delete(ctx, secret); err != nil && !kerrors.IsNotFound(err) {
-				return false, fmt.Errorf("failed to delete secret: %w", err)
+				return fmt.Errorf("failed to delete secret: %w", err)
 			}
 			log.Info("Deleted jitconfig secret")
 		} else {
@@ -700,10 +628,10 @@ func (r *EphemeralRunnerReconciler) cleanupResources(ctx context.Context, epheme
 	case kerrors.IsNotFound(err):
 		log.Info("Runner jitconfig secret is deleted")
 	default:
-		return false, err
+		return err
 	}
 
-	return false, nil
+	return nil
 }
 
 func (r *EphemeralRunnerReconciler) cleanupContainerHooksResources(ctx context.Context, ephemeralRunner *v1alpha1.EphemeralRunner, log logr.Logger) error {
@@ -1277,163 +1205,15 @@ func runnerIDFromJITSecret(secret *corev1.Secret) (int, error) {
 	return runnerID, nil
 }
 
-// releaseRunnerOfTerminatingPod handles a runner whose pod is being deleted
-// while the runner container has not terminated: an eviction, a drain, a
-// preemption, a manual delete, or taint-based eviction from a lost node.
-//
-// How long that pod stays in the API is not up to this controller. The grace
-// period, preStop hooks and finalizers come from the user's pod template, and
-// a pod on a lost node stays Terminating, still reporting the runner as running,
-// until the Node object is removed. Meanwhile the runner keeps counting toward
-// the scale set, and nothing about the pod changes to wake this reconciler.
-//
-// The pod's deletionTimestamp is the end of its grace period, so until then
-// the runner is left alone and only checked again at that deadline. A pod that
-// goes away in time takes the usual path. Past the deadline, the runner is
-// released: see releaseRunner.
-func (r *EphemeralRunnerReconciler) releaseRunnerOfTerminatingPod(ctx context.Context, ephemeralRunner *v1alpha1.EphemeralRunner, pod *corev1.Pod, log logr.Logger) (ctrl.Result, error) {
-	if wait := time.Until(pod.DeletionTimestamp.Time); wait > 0 {
-		log.Info("Runner pod is terminating, checking the runner again once its grace period ends", "requeueAfter", wait)
-		return ctrl.Result{RequeueAfter: wait}, nil
-	}
-
-	log.Info("Runner pod is still terminating past its deletion deadline, releasing the runner", "podDeletionTimestamp", pod.DeletionTimestamp, "nodeName", pod.Spec.NodeName)
-	if err := r.setRunnerRelease(ctx, ephemeralRunner, runnerReleaseStateRequested, false); err != nil {
-		return ctrl.Result{}, err
-	}
-	return r.releaseRunner(ctx, ephemeralRunner, log)
-}
-
-// releaseRunner finishes the release of a runner whose pod got stuck
-// terminating, which is recorded on the runner before anything else happens.
-//
-// The record is what every later pass goes by, whatever the pod does in the
-// meantime. A runner that is being released never gets its pod back: the pod
-// can vanish, for example when the Node object is removed, and re-creating it
-// would hand a new pod the jitconfig of a registration that is being removed,
-// or that the lost node is still using.
-//
-// The Actions service decides rather than a timeout. It refuses to remove a
-// runner that is executing a job, which keeps a runner still finishing its job,
-// or one the service has not yet noticed is gone, and it is asked again later.
-// Once the service accepts the removal, the runner can never take a job. That
-// is recorded together with dropping the registration finalizer, so a retry of
-// the deletion below never asks again, and the EphemeralRunner is deleted so
-// the set stops counting it and replaces it. Its finalizer force deletes the
-// pod, which is past its deadline.
-func (r *EphemeralRunnerReconciler) releaseRunner(ctx context.Context, ephemeralRunner *v1alpha1.EphemeralRunner, log logr.Logger) (ctrl.Result, error) {
-	if !runnerReleaseConfirmed(ephemeralRunner) {
-		removed, err := r.removeRunnerOfStuckPod(ctx, ephemeralRunner, log)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		if !removed {
-			log.Info("Runner is being released but is still executing a job, checking again later", "requeueAfter", busyRunnerRequeueInterval)
-			return ctrl.Result{RequeueAfter: busyRunnerRequeueInterval}, nil
-		}
-		if err := r.setRunnerRelease(ctx, ephemeralRunner, runnerReleaseStateConfirmed, true); err != nil {
-			return ctrl.Result{}, err
-		}
-	}
-
-	log.Info("Runner is removed from the service, deleting the ephemeral runner")
-	if err := r.Delete(ctx, ephemeralRunner); client.IgnoreNotFound(err) != nil {
-		return ctrl.Result{}, fmt.Errorf("failed to delete the released ephemeral runner: %w", err)
-	}
-	return ctrl.Result{}, nil
-}
-
-// setRunnerRelease persists the release state on the runner, and with it drops
-// the registration finalizer when the registration is gone.
-//
-// The patch is guarded by the resource version, so it cannot drop a finalizer
-// another controller added in the meantime; a conflict is retried by the next
-// pass. It is made on a copy, carrying only these changes, and only they and
-// the new resource version are written back. The caller may hold changes of
-// its own in ephemeralRunner that are not persisted yet, such as the finalizer
-// branch deferring the removal of the registration finalizer, and having the
-// response overwrite the object would silently undo them.
-func (r *EphemeralRunnerReconciler) setRunnerRelease(ctx context.Context, ephemeralRunner *v1alpha1.EphemeralRunner, state string, dropRegistrationFinalizer bool) error {
-	if ephemeralRunner.Annotations[AnnotationKeyRunnerRelease] == state &&
-		(!dropRegistrationFinalizer || !controllerutil.ContainsFinalizer(ephemeralRunner, ephemeralRunnerActionsFinalizerName)) {
-		return nil
-	}
-
-	base := ephemeralRunner.DeepCopy()
-	updated := ephemeralRunner.DeepCopy()
-	if updated.Annotations == nil {
-		updated.Annotations = make(map[string]string, 1)
-	}
-	updated.Annotations[AnnotationKeyRunnerRelease] = state
-	if dropRegistrationFinalizer {
-		controllerutil.RemoveFinalizer(updated, ephemeralRunnerActionsFinalizerName)
-	}
-	if err := r.Patch(ctx, updated, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
-		return fmt.Errorf("failed to record the runner release as %s: %w", state, err)
-	}
-
-	if ephemeralRunner.Annotations == nil {
-		ephemeralRunner.Annotations = make(map[string]string, 1)
-	}
-	ephemeralRunner.Annotations[AnnotationKeyRunnerRelease] = state
-	if dropRegistrationFinalizer {
-		controllerutil.RemoveFinalizer(ephemeralRunner, ephemeralRunnerActionsFinalizerName)
-	}
-	ephemeralRunner.ResourceVersion = updated.ResourceVersion
-	return nil
-}
-
-func runnerReleaseRequested(ephemeralRunner *v1alpha1.EphemeralRunner) bool {
-	_, ok := ephemeralRunner.Annotations[AnnotationKeyRunnerRelease]
-	return ok
-}
-
-func runnerReleaseConfirmed(ephemeralRunner *v1alpha1.EphemeralRunner) bool {
-	return ephemeralRunner.Annotations[AnnotationKeyRunnerRelease] == runnerReleaseStateConfirmed
-}
-
-// removeRunnerOfStuckPod asks the service to remove the runner of a pod stuck
-// terminating, reporting false while the runner is still executing a job. A
-// runner that never got a registration, or whose registration is already gone,
-// counts as removed.
-func (r *EphemeralRunnerReconciler) removeRunnerOfStuckPod(ctx context.Context, ephemeralRunner *v1alpha1.EphemeralRunner, log logr.Logger) (bool, error) {
-	getActionsClient := sync.OnceValues(func() (multiclient.Client, error) {
-		return r.GetActionsService(ctx, ephemeralRunner)
-	})
-	runnerID, err := r.registeredRunnerID(ctx, ephemeralRunner, getActionsClient, log)
-	if err != nil {
-		return false, fmt.Errorf("failed to resolve the registration of the runner of a stuck pod: %w", err)
-	}
-	if runnerID == 0 {
-		return true, nil
-	}
-
-	actionsClient, err := getActionsClient()
-	if err != nil {
-		return false, fmt.Errorf("failed to get actions client: %w", err)
-	}
-
-	err = actionsClient.RemoveRunner(ctx, int64(runnerID))
-	switch {
-	case err == nil, errors.Is(err, scaleset.RunnerNotFoundError), errors.Is(err, scaleset.NotFoundError):
-		return true, nil
-	case errors.Is(err, scaleset.JobStillRunningError):
-		return false, nil
-	default:
-		return false, fmt.Errorf("failed to remove the runner of a stuck pod from the service: %w", err)
-	}
-}
-
 // removeRunnerOfLivePod removes the registration of a runner whose pod may
 // still be executing a job, reporting whether it did. A runner without such a
 // pod is left alone and reported as not removed.
 //
 // The service refuses to remove a runner that is executing a job, and that
 // refusal is returned as scaleset.JobStillRunningError so the pod can be kept.
-// Nothing here waits on the service when the pod is gone, being deleted within
-// its grace period, or has nothing left running. A pod stuck terminating counts
-// as live: its runner may still be executing a job, and the cleanup force
-// deletes such a pod once the finalizer lets it through.
+// Nothing here waits on the service when the pod is gone, being deleted, or
+// has nothing left running, unless the pod is stuck terminating, which is
+// reported so it can be force deleted once the runner is removed.
 func (r *EphemeralRunnerReconciler) removeRunnerOfLivePod(ctx context.Context, ephemeralRunner *v1alpha1.EphemeralRunner, runnerID int, getActionsClient func() (multiclient.Client, error), log logr.Logger) (removed bool, podStuck bool, err error) {
 	if r.APIReader == nil {
 		return false, false, errors.New("APIReader is not configured, cannot confirm the runner pod state without reading through the cache")
@@ -1449,7 +1229,9 @@ func (r *EphemeralRunnerReconciler) removeRunnerOfLivePod(ctx context.Context, e
 		return false, false, fmt.Errorf("failed to get the runner pod: %w", err)
 	}
 
-	if podTerminated(pod) || !pod.DeletionTimestamp.IsZero() && !podStuckTerminating(pod) {
+	untilDeadline, terminating := untilPodDeletionDeadline(pod)
+	podStuck = terminating && untilDeadline <= 0
+	if !podStuck && (!pod.DeletionTimestamp.IsZero() || podTerminated(pod)) {
 		return false, false, nil
 	}
 
@@ -1465,7 +1247,7 @@ func (r *EphemeralRunnerReconciler) removeRunnerOfLivePod(ctx context.Context, e
 		log.Info("Runner is already removed from the service", "runnerId", runnerID)
 	}
 
-	return true, podStuckTerminating(pod), nil
+	return true, podStuck, nil
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -1493,14 +1275,6 @@ func (r *EphemeralRunnerReconciler) SetupWithManager(mgr ctrl.Manager, opts ...O
 			WithEventFilter(predicate.ResourceVersionChangedPredicate{}),
 		opts,
 	).Complete(r)
-}
-
-// podStuckTerminating reports whether a pod is still in the API past the end
-// of its graceful deletion. Only a kubelet can finish that deletion, so a bound
-// pod still here past its deadline is on a node that cannot, such as a lost
-// one, and would otherwise stay Terminating with nothing to account for it.
-func podStuckTerminating(pod *corev1.Pod) bool {
-	return pod.Spec.NodeName != "" && !pod.DeletionTimestamp.IsZero() && !time.Now().Before(pod.DeletionTimestamp.Time)
 }
 
 // podTerminated reports whether every container in the pod has stopped.
@@ -1604,9 +1378,18 @@ func runnerContainerStatus(pod *corev1.Pod) *corev1.ContainerStatus {
 	return nil
 }
 
-func runnerContainerTerminated(pod *corev1.Pod) bool {
-	cs := runnerContainerStatus(pod)
-	return cs != nil && cs.State.Terminated != nil
+// untilPodDeletionDeadline reports whether a pod is being deleted on a node
+// without its runner reporting that it stopped, and how long until its
+// deletion deadline. Only a kubelet holds a pod past it, and on a lost node it
+// never lets go.
+func untilPodDeletionDeadline(pod *corev1.Pod) (time.Duration, bool) {
+	if pod.DeletionTimestamp.IsZero() || pod.Spec.NodeName == "" {
+		return 0, false
+	}
+	if cs := runnerContainerStatus(pod); cs != nil && cs.State.Terminated != nil {
+		return 0, false
+	}
+	return time.Until(pod.DeletionTimestamp.Time), true
 }
 
 func initContainerFailed(pod *corev1.Pod) bool {
