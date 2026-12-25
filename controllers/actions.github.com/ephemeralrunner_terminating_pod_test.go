@@ -17,13 +17,22 @@ import (
 
 // holdPodTerminating binds the pod to a node, deletes it gracefully and keeps
 // it in the API, as a kubelet does during the grace period, or forever on a
-// lost node.
+// lost node. The fake API server stamps the deletion with the current time, so
+// the deadline margin is dropped to put the pod at its deadline.
 func (f *unrecordedRunnerIDFixture) holdPodTerminating(pod *corev1.Pod) {
+	dropPodDeletionDeadlineMargin(f.t)
+
 	ctx := f.t.Context()
 	pod.Spec.NodeName = "lost-node"
 	pod.Finalizers = append(pod.Finalizers, "test.actions.github.com/kubelet")
 	require.NoError(f.t, f.c.Update(ctx, pod))
 	require.NoError(f.t, f.c.Delete(ctx, pod))
+}
+
+func dropPodDeletionDeadlineMargin(t *testing.T) {
+	previous := podDeletionDeadlineMargin
+	podDeletionDeadlineMargin = 0
+	t.Cleanup(func() { podDeletionDeadlineMargin = previous })
 }
 
 func (f *unrecordedRunnerIDFixture) assignJob() {
@@ -183,7 +192,7 @@ func TestRunnerOfTerminatingPodIsLeftAloneUntilItsGracePeriodEnds(t *testing.T) 
 	result, err := f.runnerController.releaseRunnerOfTerminatingPod(t.Context(), f.runner(), pod, unrecordedTestRunnerID, logr.Discard())
 	require.NoError(t, err)
 	require.Greater(t, result.RequeueAfter, 59*time.Minute, "the runner should be checked again when the grace period ends")
-	require.LessOrEqual(t, result.RequeueAfter, time.Hour)
+	require.LessOrEqual(t, result.RequeueAfter, time.Hour+podDeletionDeadlineMargin)
 	require.Empty(t, f.removals, "the service must not be asked during the grace period")
 	require.True(t, f.runner().DeletionTimestamp.IsZero())
 }
@@ -277,6 +286,7 @@ func TestFinishedRunnerComesBackToForceDeleteItsPod(t *testing.T) {
 
 func TestRunnerFinalizerHoldingForItsPodDoesNotQueueARemovedRegistration(t *testing.T) {
 	f := newUnrecordedRunnerIDFixture(t, 0)
+	dropPodDeletionDeadlineMargin(t)
 	deletes := f.recordPodDeletes()
 	_, err := f.reconcileRunner()
 	require.NoError(t, err)
@@ -304,6 +314,111 @@ func TestRunnerFinalizerHoldingForItsPodDoesNotQueueARemovedRegistration(t *test
 	require.Empty(t, f.queue.queued(), "a registration removed synchronously must not be queued again")
 	require.Equal(t, []int64{unrecordedTestRunnerID}, f.removals)
 	require.True(t, deletes.forceDeleted(pod))
+}
+
+func TestCrashedRunnerOfTerminatingPodComesBackToForceDeleteIt(t *testing.T) {
+	f := newUnrecordedRunnerIDFixture(t, 0)
+	deletes := f.recordPodDeletes()
+	_, err := f.reconcileRunner()
+	require.NoError(t, err)
+
+	// The runner crashed while a sidecar kept the pod running, and the node
+	// was lost while the pod was being deleted.
+	pod := f.pod()
+	pod.Status.ContainerStatuses[0].State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1}}
+	require.NoError(t, f.c.Status().Update(t.Context(), pod))
+	f.holdPodTerminating(f.pod())
+
+	deletes.shift = time.Hour
+	result, err := f.reconcileRunner()
+	require.NoError(t, err)
+	require.Greater(t, result.RequeueAfter, 59*time.Minute, "a lost node sends no events, the runner must come back at the deadline")
+	require.Empty(t, deletes.deletes)
+
+	deletes.shift = 0
+	runner := f.runner()
+	expired := runner.DeepCopy()
+	expired.Status.Failures = nil
+	require.NoError(t, f.c.Status().Patch(t.Context(), expired, client.MergeFrom(runner)), "skip the failure backoff")
+	pod = f.pod()
+	_, err = f.reconcileRunner()
+	require.NoError(t, err)
+	require.True(t, deletes.forceDeleted(pod))
+	require.Empty(t, f.removals, "a crashed runner without a job keeps its registration for the next pod")
+}
+
+func TestRunnerThatNeverStartedOnALostNodeIsReleased(t *testing.T) {
+	f := newUnrecordedRunnerIDFixture(t, 0)
+	f.reply = nil
+
+	// The runner ID is not recorded and the runner container never reported.
+	pod := f.pod()
+	pod.Status.Phase = corev1.PodPending
+	pod.Status.ContainerStatuses = nil
+	require.NoError(t, f.c.Status().Update(t.Context(), pod))
+	f.holdPodTerminating(f.pod())
+	require.Zero(t, f.runner().Status.RunnerID)
+
+	_, err := f.reconcileRunner()
+	require.NoError(t, err)
+	require.Equal(t, []int64{unrecordedTestRunnerID}, f.removals, "the runner ID is recovered from the jitconfig secret")
+	require.False(t, f.runner().DeletionTimestamp.IsZero())
+}
+
+func TestRunnerOfUnboundTerminatingPodIsNotReleased(t *testing.T) {
+	f := newUnrecordedRunnerIDFixture(t, 0)
+	dropPodDeletionDeadlineMargin(t)
+	f.reply = nil
+	_, err := f.reconcileRunner()
+	require.NoError(t, err)
+
+	// Only a finalizer, not a kubelet, can keep an unbound pod in the API.
+	pod := f.pod()
+	pod.Finalizers = append(pod.Finalizers, "example.com/foreign")
+	require.NoError(t, f.c.Update(t.Context(), pod))
+	require.NoError(t, f.c.Delete(t.Context(), pod))
+
+	_, err = f.reconcileRunner()
+	require.NoError(t, err)
+	require.Empty(t, f.removals)
+	require.True(t, f.runner().DeletionTimestamp.IsZero())
+}
+
+func TestRunnerFinalizerWaitsForContainerHookPods(t *testing.T) {
+	f := newUnrecordedRunnerIDFixture(t, 0)
+	f.reply = nil
+	deletes := f.recordPodDeletes()
+	ctx := t.Context()
+	_, err := f.reconcileRunner()
+	require.NoError(t, err)
+
+	runner := f.runner()
+	runner.Spec.Spec.Containers[0].Env = append(runner.Spec.Spec.Containers[0].Env, corev1.EnvVar{Name: "ACTIONS_RUNNER_CONTAINER_HOOKS", Value: "/hooks/index.js"})
+	require.NoError(t, f.c.Update(ctx, runner))
+	linked := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      f.runnerKey.Name + "-workflow",
+			Namespace: f.runnerKey.Namespace,
+			Labels:    map[string]string{"runner-pod": f.runnerKey.Name},
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "job", Image: "busybox"}}},
+	}
+	require.NoError(t, f.c.Create(ctx, linked))
+	require.NoError(t, f.c.Get(ctx, client.ObjectKeyFromObject(linked), linked))
+	f.holdPodTerminating(linked)
+
+	require.NoError(t, f.c.Delete(ctx, f.runner()))
+	deletes.shift = time.Hour
+	result, err := f.reconcileRunner()
+	require.NoError(t, err)
+	require.Greater(t, result.RequeueAfter, 59*time.Minute)
+	require.NotNil(t, f.runner(), "the finalizer must stay while a workflow pod is in its grace period")
+
+	deletes.shift = 0
+	_, err = f.reconcileRunner()
+	require.NoError(t, err)
+	require.Nil(t, f.runner())
+	require.True(t, deletes.forceDeleted(linked), "workflow pods have no owner, they must not be left hanging")
 }
 
 func TestRunnerOfLivePodIsNotRemovedFromTheService(t *testing.T) {
