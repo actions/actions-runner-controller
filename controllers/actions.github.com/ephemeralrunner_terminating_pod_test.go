@@ -1,0 +1,208 @@
+package actionsgithubcom
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/actions/actions-runner-controller/apis/actions.github.com/v1alpha1"
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+)
+
+// holdPodTerminating binds the runner pod to a node, deletes it gracefully and
+// keeps it in the API, as a kubelet does during the grace period, or forever on
+// a lost node. The fake API server puts the deadline at the time of deletion,
+// so the clock skew margin is dropped to put the pod past it.
+func (f *unrecordedRunnerIDFixture) holdPodTerminating() {
+	margin := podDeletionDeadlineMargin
+	podDeletionDeadlineMargin = 0
+	f.t.Cleanup(func() { podDeletionDeadlineMargin = margin })
+
+	ctx := f.t.Context()
+	pod := f.pod()
+	pod.UID = "runner-pod-uid"
+	pod.Spec.NodeName = "lost-node"
+	pod.Finalizers = append(pod.Finalizers, "test.actions.github.com/kubelet")
+	require.NoError(f.t, f.c.Update(ctx, pod))
+	require.NoError(f.t, f.c.Delete(ctx, pod))
+}
+
+// recordForceDeletes counts the pod deletes the runner controller makes with
+// no grace period, pinned to the pod's UID, failing the first failures of them.
+// The fake API server keeps a pod with a finalizer whatever the grace period.
+func (f *unrecordedRunnerIDFixture) recordForceDeletes(failures int) *int {
+	var forced int
+	f.runnerController.Client = interceptor.NewClient(f.c, interceptor.Funcs{
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			var o client.DeleteOptions
+			o.ApplyOptions(opts)
+			if _, ok := obj.(*corev1.Pod); ok && o.GracePeriodSeconds != nil && *o.GracePeriodSeconds == 0 {
+				require.Equal(f.t, obj.GetUID(), *o.Preconditions.UID)
+				if failures > 0 {
+					failures--
+					return errors.New("injected force delete failure")
+				}
+				forced++
+			}
+			return c.Delete(ctx, obj, opts...)
+		},
+	})
+	return &forced
+}
+
+func TestRunnerOfStuckPodIsKeptUntilTheServiceReleasesIt(t *testing.T) {
+	for name, lostStatus := range map[string]bool{"last status running": false, "failed without status": true} {
+		t.Run(name, func(t *testing.T) {
+			f := newUnrecordedRunnerIDFixture(t, 0)
+			forced := f.recordForceDeletes(0)
+			_, err := f.reconcileRunner()
+			require.NoError(t, err)
+			runner := f.runner()
+			assigned := runner.DeepCopy()
+			assigned.Status.JobID = "job-1"
+			require.NoError(t, f.c.Status().Patch(t.Context(), assigned, client.MergeFrom(runner)))
+			f.holdPodTerminating()
+			if lostStatus {
+				// The control plane fails a pod on a lost node without its
+				// containers ever reporting.
+				pod := f.pod()
+				pod.Status.Phase = corev1.PodFailed
+				pod.Status.ContainerStatuses = nil
+				require.NoError(t, f.c.Status().Update(t.Context(), pod))
+			}
+
+			_, err = f.reconcileRunner()
+			require.NoError(t, err)
+			require.False(t, f.runner().DeletionTimestamp.IsZero(), "the runner of a stuck pod should be deleted")
+
+			result, err := f.reconcileRunner()
+			require.NoError(t, err)
+			require.Equal(t, busyRunnerRequeueInterval, result.RequeueAfter, "a lost node sends no events, the runner must be checked again")
+			require.Equal(t, []int64{unrecordedTestRunnerID}, f.removals)
+			require.NotNil(t, f.runner(), "a runner the service reports busy must be kept")
+			require.Zero(t, *forced, "the pod of a runner the service reports busy must not be force deleted")
+
+			// The service fails the job of the lost runner.
+			f.reply = nil
+			_, err = f.reconcileRunner()
+			require.NoError(t, err)
+			require.Nil(t, f.runner())
+			require.Equal(t, 1, *forced, "the pod past its deadline must not be left hanging")
+			require.Empty(t, f.queue.queued(), "the registration is already released")
+
+			_, err = f.reconcileSet()
+			require.NoError(t, err)
+			var runners v1alpha1.EphemeralRunnerList
+			require.NoError(t, f.c.List(t.Context(), &runners, client.InNamespace(f.set.Namespace)))
+			require.Len(t, runners.Items, 1)
+			require.NotEqual(t, f.runnerKey.Name, runners.Items[0].Name, "the set should replace the released runner")
+		})
+	}
+}
+
+func TestStuckPodIsForceDeletedOnRetryAfterAFailedForceDelete(t *testing.T) {
+	f := newUnrecordedRunnerIDFixture(t, 0)
+	forced := f.recordForceDeletes(1)
+	_, err := f.reconcileRunner()
+	require.NoError(t, err)
+	f.holdPodTerminating()
+	f.reply = nil
+	require.NoError(t, f.c.Delete(t.Context(), f.runner()))
+
+	_, err = f.reconcileRunner()
+	require.Error(t, err)
+	require.Contains(t, f.runner().Finalizers, ephemeralRunnerActionsFinalizerName, "the retry has to confirm the removal again")
+
+	_, err = f.reconcileRunner()
+	require.NoError(t, err)
+	require.Nil(t, f.runner())
+	require.Equal(t, 1, *forced)
+	require.Empty(t, f.queue.queued())
+}
+
+func TestRunnerOfTerminatingPodIsCheckedAgainWhenItsGracePeriodEnds(t *testing.T) {
+	for name, phase := range map[string]corev1.PodPhase{"running": "", "pending without status": corev1.PodPending, "failed without status": corev1.PodFailed} {
+		t.Run(name, func(t *testing.T) {
+			f := newUnrecordedRunnerIDFixture(t, 0)
+			_, err := f.reconcileRunner()
+			require.NoError(t, err)
+			f.holdPodTerminating()
+			if phase != "" {
+				pod := f.pod()
+				pod.Status.Phase = phase
+				pod.Status.ContainerStatuses = nil
+				require.NoError(t, f.c.Status().Update(t.Context(), pod))
+			}
+			f.runnerController.Client = interceptor.NewClient(f.c, interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if err := c.Get(ctx, key, obj, opts...); err != nil {
+						return err
+					}
+					if pod, ok := obj.(*corev1.Pod); ok {
+						deadline := metav1.NewTime(time.Now().Add(time.Hour))
+						pod.DeletionTimestamp = &deadline
+					}
+					return nil
+				},
+			})
+
+			result, err := f.reconcileRunner()
+			require.NoError(t, err)
+			require.Greater(t, result.RequeueAfter, 59*time.Minute, "a lost node sends no events, the runner must be checked again at the deadline")
+			require.True(t, f.runner().DeletionTimestamp.IsZero(), "the runner must be left alone during the grace period")
+			require.Empty(t, f.removals)
+		})
+	}
+}
+
+func TestStuckPodIsForceDeletedWhenTheCacheHasNotSeenIt(t *testing.T) {
+	f := newUnrecordedRunnerIDFixture(t, 0)
+	_, err := f.reconcileRunner()
+	require.NoError(t, err)
+	f.holdPodTerminating()
+	f.reply = nil
+	require.NoError(t, f.c.Delete(t.Context(), f.runner()))
+
+	var forced int
+	f.runnerController.Client = interceptor.NewClient(f.c, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*corev1.Pod); ok {
+				return kerrors.NewNotFound(corev1.Resource("pods"), key.Name)
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			var o client.DeleteOptions
+			o.ApplyOptions(opts)
+			if o.GracePeriodSeconds != nil && *o.GracePeriodSeconds == 0 && *o.Preconditions.UID == "runner-pod-uid" {
+				forced++
+			}
+			return c.Delete(ctx, obj, opts...)
+		},
+	})
+
+	_, err = f.reconcileRunner()
+	require.NoError(t, err)
+	require.Nil(t, f.runner())
+	require.Equal(t, 1, forced, "the pod checked through the API must be force deleted, whatever the cache shows")
+}
+
+func TestRunnerOfPodJustPastItsDeadlineIsGivenTheClockSkewMargin(t *testing.T) {
+	f := newUnrecordedRunnerIDFixture(t, 0)
+	_, err := f.reconcileRunner()
+	require.NoError(t, err)
+	f.holdPodTerminating()
+	podDeletionDeadlineMargin = time.Minute
+
+	result, err := f.reconcileRunner()
+	require.NoError(t, err)
+	require.Greater(t, result.RequeueAfter, 59*time.Second, "the runner must be checked again once the margin has passed")
+	require.True(t, f.runner().DeletionTimestamp.IsZero())
+	require.Empty(t, f.removals)
+}
