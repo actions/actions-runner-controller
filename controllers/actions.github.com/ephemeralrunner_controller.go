@@ -1346,6 +1346,14 @@ func (r *EphemeralRunnerReconciler) SetupWithManager(mgr ctrl.Manager, opts ...O
 	).Complete(r)
 }
 
+// podStuckTerminating reports whether a pod is still in the API past the end
+// of its graceful deletion. Only a kubelet can finish that deletion, so a bound
+// pod still here past its deadline is on a node that cannot, such as a lost
+// one, and would otherwise stay Terminating with nothing to account for it.
+func podStuckTerminating(pod *corev1.Pod) bool {
+	return pod.Spec.NodeName != "" && !pod.DeletionTimestamp.IsZero() && !time.Now().Before(pod.DeletionTimestamp.Time)
+}
+
 // podTerminated reports whether every container in the pod has stopped.
 //
 // No container the kubelet has reported on may still be running. That check is
@@ -1367,14 +1375,6 @@ func (r *EphemeralRunnerReconciler) SetupWithManager(mgr ctrl.Manager, opts ...O
 // are checked too. A pod still running one of those, or a legacy sidecar
 // alongside the runner, is not terminated no matter what the runner container
 // did.
-// podStuckTerminating reports whether a pod is still in the API past the end
-// of its graceful deletion. Only a kubelet can finish that deletion, so a bound
-// pod still here past its deadline is on a node that cannot, such as a lost
-// one, and would otherwise stay Terminating with nothing to account for it.
-func podStuckTerminating(pod *corev1.Pod) bool {
-	return pod.Spec.NodeName != "" && !pod.DeletionTimestamp.IsZero() && !time.Now().Before(pod.DeletionTimestamp.Time)
-}
-
 func podTerminated(pod *corev1.Pod) bool {
 	for i := range pod.Status.ContainerStatuses {
 		if pod.Status.ContainerStatuses[i].State.Terminated == nil {
