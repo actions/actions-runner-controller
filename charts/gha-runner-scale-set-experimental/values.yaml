@@ -59,6 +59,7 @@ secretResolution:
   ## auth.secretName selects the Azure secret containing the GitHub app/token configuration.
   ## azureKeyVault.secretKey is not supported; it was never used by the API/resolver
   ## and is now rejected rather than silently ignored. Set auth.secretName explicitly.
+  ## Empty certificatePath selects Azure workload identity; controller and listener pods and service accounts need the azure.workload.identity labels and annotations.
   # azureKeyVault:
   #   url: ""
   #   clientId: ""

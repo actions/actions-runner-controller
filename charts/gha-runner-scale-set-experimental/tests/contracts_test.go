@@ -101,6 +101,22 @@ secretResolution:
 	}
 	assert.NoError(t, azureConfig.Validate())
 
+	workloadIdentityOutput, err := renderContract(t, `
+secretResolution:
+  type: azureKeyVault
+  azureKeyVault:
+    url: https://example.vault.azure.net
+    tenantId: tenant
+    clientId: client
+`, nil)
+	require.NoError(t, err)
+	assert.NotContains(t, workloadIdentityOutput, "certificatePath:")
+	var workloadIdentityARS actionsv1alpha1.AutoscalingRunnerSet
+	require.NoError(t, yaml.UnmarshalStrict([]byte(workloadIdentityOutput), &workloadIdentityARS))
+	require.NotNil(t, workloadIdentityARS.Spec.VaultConfig)
+	require.NotNil(t, workloadIdentityARS.Spec.VaultConfig.AzureKeyVault)
+	assert.Empty(t, workloadIdentityARS.Spec.VaultConfig.AzureKeyVault.CertificatePath)
+
 	for _, discriminator := range []string{"azure_key_vault", "hashicorpVault", "", "true"} {
 		t.Run("unsupported/"+discriminator, func(t *testing.T) {
 			_, err := renderContract(t, fmt.Sprintf("secretResolution:\n  type: %q\n", discriminator), nil)

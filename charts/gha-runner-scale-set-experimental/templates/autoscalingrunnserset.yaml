@@ -169,7 +169,9 @@ spec:
       url: {{ .Values.secretResolution.azureKeyVault.url }}
       tenantId: {{ .Values.secretResolution.azureKeyVault.tenantId }}
       clientId: {{ .Values.secretResolution.azureKeyVault.clientId }}
-      certificatePath: {{ .Values.secretResolution.azureKeyVault.certificatePath }}
+      {{- with .Values.secretResolution.azureKeyVault.certificatePath }}
+      certificatePath: {{ . }}
+      {{- end }}
   {{- end }}
 
   {{- if .Values.proxy }}
