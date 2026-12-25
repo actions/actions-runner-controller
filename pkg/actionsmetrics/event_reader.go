@@ -2,8 +2,10 @@ package actionsmetrics
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"regexp"
 	"strings"
@@ -220,7 +222,7 @@ type ParseResult struct {
 	RunTime   time.Duration
 }
 
-var logLine = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}.\d{7}Z)\s(.+)$`)
+var logPrefix = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}.\d{7}Z\s`)
 var exitCodeLine = regexp.MustCompile(`##\[error\]Process completed with exit code (\d)\.`)
 
 func (reader *EventReader) fetchAndParseWorkflowJobLogs(ctx context.Context, e *gogithub.WorkflowJobEvent) (*ParseResult, error) {
@@ -237,55 +239,45 @@ func (reader *EventReader) fetchAndParseWorkflowJobLogs(ctx context.Context, e *
 		return nil, err
 	}
 
+	defer jobLogs.Body.Close()
+	return parseWorkflowJobLogs(jobLogs.Body), nil
+}
+
+func parseWorkflowJobLogs(logs io.Reader) *ParseResult {
 	exitCode := "null"
-
-	var (
-		queuedTime    time.Time
-		startedTime   time.Time
-		completedTime time.Time
-	)
-
-	func() {
-		// Read jobLogs.Body line by line
-
-		defer jobLogs.Body.Close()
-		lines := bufio.NewScanner(jobLogs.Body)
-
-		for lines.Scan() {
-			matches := logLine.FindStringSubmatch(lines.Text())
-			if matches == nil {
-				continue
-			}
-			timestamp := matches[1]
-			line := matches[2]
-
-			if strings.HasPrefix(line, "##[error]") {
-				// Get exit code
-				exitCodeMatch := exitCodeLine.FindStringSubmatch(line)
-				if exitCodeMatch != nil {
-					exitCode = exitCodeMatch[1]
-				}
-				continue
-			}
-
-			if strings.HasPrefix(line, "Waiting for a runner to pick up this job...") {
-				queuedTime, _ = time.Parse(time.RFC3339, timestamp)
-				continue
-			}
-
-			if strings.HasPrefix(line, "Job is about to start running on the runner:") {
-				startedTime, _ = time.Parse(time.RFC3339, timestamp)
-				continue
-			}
-
-			// Last line in the log will count as the completed time
-			completedTime, _ = time.Parse(time.RFC3339, timestamp)
+	var queuedTime, startedTime, completedTime time.Time
+	var lastTimestamp []byte
+	lines := bufio.NewScanner(logs)
+	for lines.Scan() {
+		raw := lines.Bytes()
+		prefix := logPrefix.Find(raw)
+		if prefix == nil || len(prefix) == len(raw) {
+			continue
 		}
-	}()
+		timestamp := prefix[:len(prefix)-1] // exclude the whitespace separator
+		line := raw[len(prefix):]
+		switch {
+		case bytes.HasPrefix(line, []byte("##[error]")):
+			if match := exitCodeLine.FindSubmatch(line); match != nil {
+				exitCode = string(match[1])
+			}
+		case bytes.HasPrefix(line, []byte("Waiting for a runner to pick up this job...")):
+			queuedTime, _ = time.Parse(time.RFC3339, string(timestamp))
+		case bytes.HasPrefix(line, []byte("Job is about to start running on the runner:")):
+			startedTime, _ = time.Parse(time.RFC3339, string(timestamp))
+		default:
+			// Only the last ordinary line determines completion. Keep its
+			// timestamp across scanner buffer reuse and parse it once at EOF.
+			lastTimestamp = append(lastTimestamp[:0], timestamp...)
+		}
+	}
+	if lastTimestamp != nil {
+		completedTime, _ = time.Parse(time.RFC3339, string(lastTimestamp))
+	}
 
 	return &ParseResult{
 		ExitCode:  exitCode,
 		QueueTime: startedTime.Sub(queuedTime),
 		RunTime:   completedTime.Sub(startedTime),
-	}, nil
+	}
 }
