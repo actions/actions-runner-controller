@@ -154,10 +154,13 @@ func (r *EphemeralRunnerReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			// before its ID was recorded as well as one deleted by hand.
 			//
 			// A pod with nothing left running cannot be executing a job, so for it,
-			// and for a runner without a pod, the removal is handed to background
-			// workers instead, so that deleting the pod and the secret below is
-			// never held up by an external API. See RunnerUnregistrationQueue for
-			// what that costs.
+			// for a pod still within its grace period, which its kubelet is
+			// already stopping, and for a runner without a pod, the removal is
+			// handed to background workers instead, so that deleting the pod and
+			// the secret below is never held up by an external API. See
+			// RunnerUnregistrationQueue for what that costs. A pod stuck
+			// terminating past its grace period is treated as live: the cleanup
+			// force deletes it, and its node may still be running the job.
 			var runnerID int
 			if runnerSelfDeregistered(&ephemeralRunner) {
 				log.Info("Runner exited successfully after running a job and its registration was removed by the service, skipping its removal")
@@ -586,12 +589,12 @@ func (r *EphemeralRunnerReconciler) cleanupResources(ctx context.Context, epheme
 				return fmt.Errorf("failed to delete pod: %w", err)
 			}
 			log.Info("Deleted the runner pod")
-		case pod.Spec.NodeName != "" && !time.Now().Before(pod.DeletionTimestamp.Time):
-			// Only a kubelet can finish a graceful deletion, so a pod still here
-			// past its deadline is on a node that cannot, such as a lost one, and
-			// would otherwise stay Terminating with nothing left to account for
-			// it. Force deleting only drops the API object: a kubelet that comes
-			// back finds the pod gone and kills whatever is left of it.
+		case podStuckTerminating(pod):
+			// Force deleting only drops the API object: a kubelet that comes back
+			// finds the pod gone and kills whatever is left of it. Every caller has
+			// already made sure the runner is not executing a job: the finalizer
+			// asks the service first (see removeRunnerOfLivePod), and a done
+			// runner's container has exited.
 			log.Info("Runner pod is still terminating past its deletion deadline, force deleting it", "deletionTimestamp", pod.DeletionTimestamp, "nodeName", pod.Spec.NodeName)
 			opts := []client.DeleteOption{client.GracePeriodSeconds(0)}
 			if pod.UID != "" {
@@ -1278,8 +1281,10 @@ func (r *EphemeralRunnerReconciler) releaseRunnerOfTerminatingPod(ctx context.Co
 //
 // The service refuses to remove a runner that is executing a job, and that
 // refusal is returned as scaleset.JobStillRunningError so the pod can be kept.
-// Nothing here waits on the service when the pod is gone, being deleted, or
-// has nothing left running.
+// Nothing here waits on the service when the pod is gone, being deleted within
+// its grace period, or has nothing left running. A pod stuck terminating counts
+// as live: its runner may still be executing a job, and the cleanup force
+// deletes such a pod once the finalizer lets it through.
 func (r *EphemeralRunnerReconciler) removeRunnerOfLivePod(ctx context.Context, ephemeralRunner *v1alpha1.EphemeralRunner, runnerID int, getActionsClient func() (multiclient.Client, error), log logr.Logger) (bool, error) {
 	if r.APIReader == nil {
 		return false, errors.New("APIReader is not configured, cannot confirm the runner pod state without reading through the cache")
@@ -1295,7 +1300,7 @@ func (r *EphemeralRunnerReconciler) removeRunnerOfLivePod(ctx context.Context, e
 		return false, fmt.Errorf("failed to get the runner pod: %w", err)
 	}
 
-	if !pod.DeletionTimestamp.IsZero() || podTerminated(pod) {
+	if podTerminated(pod) || !pod.DeletionTimestamp.IsZero() && !podStuckTerminating(pod) {
 		return false, nil
 	}
 
@@ -1362,6 +1367,14 @@ func (r *EphemeralRunnerReconciler) SetupWithManager(mgr ctrl.Manager, opts ...O
 // are checked too. A pod still running one of those, or a legacy sidecar
 // alongside the runner, is not terminated no matter what the runner container
 // did.
+// podStuckTerminating reports whether a pod is still in the API past the end
+// of its graceful deletion. Only a kubelet can finish that deletion, so a bound
+// pod still here past its deadline is on a node that cannot, such as a lost
+// one, and would otherwise stay Terminating with nothing to account for it.
+func podStuckTerminating(pod *corev1.Pod) bool {
+	return pod.Spec.NodeName != "" && !pod.DeletionTimestamp.IsZero() && !time.Now().Before(pod.DeletionTimestamp.Time)
+}
+
 func podTerminated(pod *corev1.Pod) bool {
 	for i := range pod.Status.ContainerStatuses {
 		if pod.Status.ContainerStatuses[i].State.Terminated == nil {

@@ -116,6 +116,34 @@ func TestIdleRunnerOfTerminatingPodIsReleasedImmediately(t *testing.T) {
 	require.Equal(t, []string{f.runnerKey.Name}, *forced)
 }
 
+func TestDeletedRunnerOfStuckPodIsKeptWhileTheServiceReportsItBusy(t *testing.T) {
+	f := newUnrecordedRunnerIDFixture(t, 0)
+	forced := f.recordForceDeletes()
+	_, err := f.reconcileRunner()
+	require.NoError(t, err)
+	f.assignJob()
+	f.holdPodTerminating()
+	require.NoError(t, f.c.Delete(t.Context(), f.runner()))
+
+	result, err := f.reconcileRunner()
+	require.NoError(t, err)
+	require.Equal(t, busyRunnerRequeueInterval, result.RequeueAfter)
+	require.Equal(t, []int64{unrecordedTestRunnerID}, f.removals, "a stuck pod may still be executing a job, the service must be asked")
+	require.Empty(t, *forced, "the pod of a runner the service reports busy was force deleted")
+	require.Empty(t, f.queue.queued())
+	runner := f.runner()
+	require.NotNil(t, runner)
+	require.Contains(t, runner.Finalizers, ephemeralRunnerActionsFinalizerName)
+	require.Contains(t, runner.Finalizers, ephemeralRunnerFinalizerName)
+
+	f.reply = nil
+	_, err = f.reconcileRunner()
+	require.NoError(t, err)
+	require.Nil(t, f.runner())
+	require.Empty(t, f.queue.queued(), "the registration is already released")
+	require.Equal(t, []string{f.runnerKey.Name}, *forced)
+}
+
 func TestRunnerOfTerminatingPodIsLeftAloneUntilItsGracePeriodEnds(t *testing.T) {
 	f := newUnrecordedRunnerIDFixture(t, 0)
 	f.reply = nil
