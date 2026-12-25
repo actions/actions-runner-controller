@@ -63,6 +63,16 @@ const (
 	// visible in the pod spec, which references the secret by name, so the
 	// resource version is carried on the pod to make the drift observable.
 	AnnotationKeyListenerConfigResourceVersion = "actions.github.com/listener-config-resource-version"
+	// AnnotationKeyRunnerRelease records on an EphemeralRunner whose pod got
+	// stuck terminating that the runner is being released, and once the Actions
+	// service accepts the removal, that it is released. The runner is never
+	// given a pod again, and a released runner is never asked about again.
+	AnnotationKeyRunnerRelease = "actions.github.com/runner-release"
+)
+
+const (
+	runnerReleaseStateRequested = "requested"
+	runnerReleaseStateConfirmed = "confirmed"
 )
 
 // Labels applied to listener roles
