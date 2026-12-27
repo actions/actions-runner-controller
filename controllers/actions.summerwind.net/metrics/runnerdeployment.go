@@ -35,3 +35,11 @@ func SetRunnerDeployment(rd v1alpha1.RunnerDeployment) {
 		runnerDeploymentReplicas.With(labels).Set(float64(*rd.Spec.Replicas))
 	}
 }
+
+// DeleteRunnerDeployment removes the metrics of a RunnerDeployment that no longer exists.
+func DeleteRunnerDeployment(namespace, name string) {
+	runnerDeploymentReplicas.Delete(prometheus.Labels{
+		rdName:      name,
+		rdNamespace: namespace,
+	})
+}
