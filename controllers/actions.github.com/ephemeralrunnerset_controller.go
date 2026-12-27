@@ -238,6 +238,11 @@ func (r *EphemeralRunnerSetReconciler) Reconcile(ctx context.Context, req ctrl.R
 		&ephemeralRunnerList,
 		client.InNamespace(req.Namespace),
 		client.MatchingFields{resourceOwnerKey: req.Name},
+		// This list runs on every event of every child runner, and deep copying
+		// the whole set dominates its cost. The items therefore share maps,
+		// slices and pointers with the informer cache: treat them as read-only
+		// and DeepCopy a runner before handing it to anything that writes to it.
+		client.UnsafeDisableDeepCopy,
 	); err != nil {
 		log.Error(err, "Unable to list child ephemeral runners")
 		return ctrl.Result{}, err
@@ -720,7 +725,8 @@ func (r *EphemeralRunnerSetReconciler) deleteEphemeralRunnersInBatches(ctx conte
 	var mu sync.Mutex
 	var errs []error
 	for i := range ephemeralRunners {
-		ephemeralRunner := ephemeralRunners[i]
+		// May be shared with the informer cache, see the List in Reconcile.
+		ephemeralRunner := ephemeralRunners[i].DeepCopy()
 		g.Go(func() error {
 			log.Info("Deleting terminated ephemeral runner", "name", ephemeralRunner.Name, "phase", ephemeralRunner.Status.Phase)
 			if err := r.Delete(ctx, ephemeralRunner); err != nil && !kerrors.IsNotFound(err) {
@@ -1149,6 +1155,9 @@ func (r *EphemeralRunnerSetReconciler) deleteIdleEphemeralRunners(ctx context.Co
 }
 
 func (r *EphemeralRunnerSetReconciler) deleteEphemeralRunnerWithActionsClient(ctx context.Context, ephemeralRunner *v1alpha1.EphemeralRunner, actionsClient multiclient.Client, log logr.Logger) (bool, error) {
+	// May be shared with the informer cache, see the List in Reconcile.
+	ephemeralRunner = ephemeralRunner.DeepCopy()
+
 	if ephemeralRunner.Status.RunnerID < 0 {
 		return false, fmt.Errorf("invalid runner ID in status: %d", ephemeralRunner.Status.RunnerID)
 	}
