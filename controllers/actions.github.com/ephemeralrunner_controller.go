@@ -1383,12 +1383,15 @@ func runnerContainerStatus(pod *corev1.Pod) *corev1.ContainerStatus {
 }
 
 // podDeletionDeadlineMargin is added to a pod's deletionTimestamp before the pod
-// is taken to be stuck. A healthy kubelet can report the runner stopped well
-// after that timestamp: its grace period starts when it sees the delete, it
-// allows extra time after a preStop hook, and the status still has to reach
-// this controller, whose clock may also run ahead of the API server's. A lost
-// node stays lost for minutes, so waiting longer costs little. A variable so
-// tests can drop it.
+// is taken to be stuck. A healthy kubelet can report the runner stopped after
+// that timestamp: its grace period starts when it sees the delete, it allows up
+// to 2s more after a preStop hook that used the whole grace period, it takes a
+// moment to notice the container exited, and the status still has to reach
+// this controller, whose clock may also run ahead of the API server's. That
+// leaves only a few seconds of slack on a healthy cluster, which a loaded API
+// server, a slow volume unmount (dind, overlay) or a kubelet under pressure can
+// use up. A lost node stays lost for minutes, so waiting longer costs little. A
+// variable so tests can drop it.
 var podDeletionDeadlineMargin = 30 * time.Second
 
 // untilPodDeletionDeadline reports whether a pod is being deleted on a node
