@@ -26,6 +26,12 @@ func TestParseWorkflowRef(t *testing.T) {
 			wantTarget:  "heads/feature/new-feature",
 		},
 		{
+			name:        "branch containing @",
+			workflowRef: "owner/repo/.github/workflows/ci.yml@refs/heads/feat@x",
+			wantName:    "ci",
+			wantTarget:  "heads/feat@x",
+		},
+		{
 			name:        "yaml extension",
 			workflowRef: "owner/repo/.github/workflows/deploy.yaml@refs/heads/develop",
 			wantName:    "deploy",

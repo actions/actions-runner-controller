@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"os"
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/actions/actions-runner-controller/cmd/ghalistener/config"
 	"github.com/actions/actions-runner-controller/cmd/ghalistener/metrics"
@@ -36,10 +38,51 @@ func main() {
 		os.Exit(1)
 	}
 
-	if err := run(ctx, config); err != nil {
-		log.Printf("Application returned an error: %v", err)
-		os.Exit(exitCode(err))
+	for {
+		err := run(ctx, config)
+		if err == nil {
+			return
+		}
+
+		wait, ok := rateLimitWait(err)
+		if !ok {
+			log.Printf("Application returned an error: %v", err)
+			os.Exit(exitCode(err))
+		}
+
+		// Exiting would get the pod recreated at once, and the new pod would
+		// hit the same spent quota, so wait for the reset in-process.
+		log.Printf("Rate limited by GitHub, restarting the listener in %s: %v", wait.Round(time.Second), err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
 	}
+}
+
+const (
+	rateLimitFallbackWait = time.Minute
+	rateLimitMaxWait      = time.Hour
+	rateLimitMaxJitter    = 30 * time.Second
+)
+
+// rateLimitWait reports how long to wait before restarting the listener
+// after err, and false when err is not a rate limit.
+func rateLimitWait(err error) (time.Duration, bool) {
+	var rl *scaleset.RateLimitError
+	if !errors.As(err, &rl) {
+		return 0, false
+	}
+
+	wait := rl.RetryAfter
+	if wait <= 0 {
+		wait = rateLimitFallbackWait
+	}
+	wait = min(wait, rateLimitMaxWait)
+
+	// Listeners sharing an installation all see the same reset time.
+	return wait + rand.N(rateLimitMaxJitter), true
 }
 
 // errRunnerScaleSetNotFound marks a failure that no restart can fix: the
@@ -162,6 +205,9 @@ func run(ctx context.Context, config *config.Config) error {
 		logger.Info("Starting listener")
 		listnerErr := listener.Run(ctx, scaler)
 		cancelMetrics(fmt.Errorf("listener exited: %w", listnerErr))
+		if ctx.Err() != nil && errors.Is(listnerErr, context.Canceled) {
+			return nil
+		}
 		return listnerErr
 	})
 

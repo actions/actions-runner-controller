@@ -420,3 +420,27 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: runner.dind.container.volumes is not supported; use runner.pod.spec.volumes
+  - it: should copy externals from the runner container image
+    set:
+      scaleset.name: "test"
+      auth.url: "https://github.com/org"
+      auth.githubToken: "gh_token12345"
+      controllerServiceAccount.name: "arc"
+      controllerServiceAccount.namespace: "arc-system"
+      runner:
+        mode: "dind"
+        container:
+          image: "registry.example.com/actions-runner:2.339.0"
+    release:
+      name: "test-name"
+      namespace: "test-namespace"
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[0].name
+          value: init-dind-externals
+      - equal:
+          path: spec.template.spec.initContainers[0].image
+          value: registry.example.com/actions-runner:2.339.0
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: registry.example.com/actions-runner:2.339.0
