@@ -1323,16 +1323,19 @@ func newEphemeralRunnersByStates(ephemeralRunnerList *v1alpha1.EphemeralRunnerLi
 
 	for i := range ephemeralRunnerList.Items {
 		r := &ephemeralRunnerList.Items[i]
+		// The registration finalizer can also be removed when unregistration is only queued.
+		if !r.DeletionTimestamp.IsZero() &&
+			!controllerutil.ContainsFinalizer(r, ephemeralRunnerActionsFinalizerName) &&
+			(r.Annotations[removedRunnerPodUIDAnnotation] != "" || runnerSelfDeregistered(r)) {
+			ephemeralRunnerState.releasing = append(ephemeralRunnerState.releasing, r)
+			continue
+		}
 		patchID, err := strconv.Atoi(r.Annotations[AnnotationKeyPatchID])
 		if err == nil && patchID > ephemeralRunnerState.latestPatchID {
 			ephemeralRunnerState.latestPatchID = patchID
 		}
 		if !r.DeletionTimestamp.IsZero() {
-			if controllerutil.ContainsFinalizer(r, ephemeralRunnerActionsFinalizerName) {
-				ephemeralRunnerState.deleting = append(ephemeralRunnerState.deleting, r)
-			} else {
-				ephemeralRunnerState.releasing = append(ephemeralRunnerState.releasing, r)
-			}
+			ephemeralRunnerState.deleting = append(ephemeralRunnerState.deleting, r)
 			continue
 		}
 

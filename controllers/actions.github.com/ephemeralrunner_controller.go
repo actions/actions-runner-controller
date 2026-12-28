@@ -605,7 +605,16 @@ func (r *EphemeralRunnerReconciler) cleanupResources(ctx context.Context, epheme
 	pod := checkedPod
 	if pod == nil {
 		pod = new(corev1.Pod)
-		if err := r.Get(ctx, client.ObjectKeyFromObject(ephemeralRunner), pod); err != nil {
+		key := client.ObjectKeyFromObject(ephemeralRunner)
+		err := r.Get(ctx, key, pod)
+		removedPodUID := ephemeralRunner.Annotations[removedRunnerPodUIDAnnotation]
+		if kerrors.IsNotFound(err) || (err == nil && removedPodUID != "" && removedPodUID != string(pod.UID)) {
+			if r.APIReader == nil {
+				return 0, errors.New("APIReader is not configured, cannot confirm the runner pod state")
+			}
+			err = r.APIReader.Get(ctx, key, pod)
+		}
+		if err != nil {
 			if !kerrors.IsNotFound(err) {
 				return 0, err
 			}
@@ -643,7 +652,15 @@ func (r *EphemeralRunnerReconciler) cleanupResources(ctx context.Context, epheme
 }
 
 func (r *EphemeralRunnerReconciler) cleanupRunnerPod(ctx context.Context, runner *v1alpha1.EphemeralRunner, pod *corev1.Pod, checked bool, log logr.Logger) (time.Duration, error) {
+	removedPodUID := runner.Annotations[removedRunnerPodUIDAnnotation]
+	if removedPodUID != "" && removedPodUID != string(pod.UID) {
+		log.Info("Skipping replacement runner pod during cleanup", "podUID", pod.UID, "removedPodUID", removedPodUID)
+		return 0, nil
+	}
 	if wait, terminating := untilPodDeletionDeadline(pod); terminating && !checked {
+		if podHasZeroDeletionGrace(pod) && (runnerContainerStopped(pod) || runnerSelfDeregistered(runner) || removedPodUID != "") {
+			return 0, nil
+		}
 		if wait > 0 {
 			return wait, nil
 		}
@@ -665,7 +682,7 @@ func (r *EphemeralRunnerReconciler) cleanupRunnerPod(ctx context.Context, runner
 		}
 		if terminating &&
 			!runnerSelfDeregistered(runner) && !runnerContainerStopped(pod) &&
-			(pod.UID == "" || runner.Annotations[removedRunnerPodUIDAnnotation] != string(pod.UID)) {
+			removedPodUID == "" {
 			if runner.DeletionTimestamp.IsZero() && !runner.IsDone() {
 				return podDeletionRecheckInterval, nil
 			}
@@ -704,7 +721,7 @@ func rememberRemovedRunnerPod(runner *v1alpha1.EphemeralRunner, pod *corev1.Pod)
 func (r *EphemeralRunnerReconciler) cleanupPod(ctx context.Context, pod *corev1.Pod, log logr.Logger) (time.Duration, error) {
 	if pod.DeletionTimestamp.IsZero() {
 		opts := r.deletePodOptions(pod)
-		waitForDeletion := pod.Spec.NodeName != "" && (len(opts) == 0 || r.TerminatedPodGracePeriodSeconds != 0)
+		waitForDeletion := len(opts) == 0 || r.TerminatedPodGracePeriodSeconds != 0
 		if len(opts) == 0 && pod.UID != "" {
 			uid := pod.UID
 			opts = append(opts, client.Preconditions{UID: &uid})
@@ -718,6 +735,9 @@ func (r *EphemeralRunnerReconciler) cleanupPod(ctx context.Context, pod *corev1.
 		if waitForDeletion {
 			return podDeletionRecheckInterval, nil
 		}
+		return 0, nil
+	}
+	if podHasZeroDeletionGrace(pod) {
 		return 0, nil
 	}
 	wait, terminating := untilPodDeletionDeadline(pod)
@@ -774,7 +794,10 @@ func (r *EphemeralRunnerReconciler) cleanupRunnerLinkedPods(ctx context.Context,
 		if err != nil {
 			errs = append(errs, fmt.Errorf("failed to delete runner linked pod %q: %w", linkedPod.Name, err))
 		}
-		pending = nextPodCleanup(pending, wait)
+		if wait > 0 {
+			// Label-linked pods do not wake the runner's owned-pod watch.
+			pending = nextPodCleanup(pending, min(wait, podDeletionRecheckInterval))
+		}
 	}
 
 	return pending, errors.Join(errs...)
@@ -1515,15 +1538,16 @@ func runnerContainerStopped(pod *corev1.Pod) bool {
 	return cs != nil && cs.State.Terminated != nil
 }
 
-// untilPodDeletionDeadline excludes unbound pods and pods held only by finalizers.
+// A bound pod can still have a running container even after a zero-grace delete.
 func untilPodDeletionDeadline(pod *corev1.Pod) (time.Duration, bool) {
 	if pod.DeletionTimestamp.IsZero() || pod.Spec.NodeName == "" {
 		return 0, false
 	}
-	if pod.DeletionGracePeriodSeconds != nil && *pod.DeletionGracePeriodSeconds == 0 {
-		return 0, false
-	}
 	return time.Until(pod.DeletionTimestamp.Add(podDeletionDeadlineMargin)), true
+}
+
+func podHasZeroDeletionGrace(pod *corev1.Pod) bool {
+	return pod.DeletionGracePeriodSeconds != nil && *pod.DeletionGracePeriodSeconds == 0
 }
 
 func initContainerFailed(pod *corev1.Pod) bool {

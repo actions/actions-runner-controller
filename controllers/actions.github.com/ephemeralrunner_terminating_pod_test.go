@@ -14,6 +14,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
 // holdPodTerminating binds the runner pod to a node, deletes it gracefully and
@@ -132,7 +133,7 @@ func TestConfirmedReleaseSurvivesAFailedForceDelete(t *testing.T) {
 }
 
 func TestSetReplacesRunnerWaitingOnlyForPodCleanup(t *testing.T) {
-	for name, reply := range map[string]error{"released": nil, "busy": errUnrecordedTestJobStillRunning} {
+	for _, name := range []string{"released", "busy", "queued"} {
 		t.Run(name, func(t *testing.T) {
 			f := newUnrecordedRunnerIDFixture(t, 0)
 			_, err := f.reconcileRunner()
@@ -143,22 +144,26 @@ func TestSetReplacesRunnerWaitingOnlyForPodCleanup(t *testing.T) {
 			pod.Finalizers = append(pod.Finalizers, "test.actions.github.com/kubelet")
 			require.NoError(t, f.c.Update(t.Context(), pod))
 
-			f.reply = reply
+			if name == "released" {
+				f.reply = nil
+			}
 			require.NoError(t, f.c.Delete(t.Context(), f.runner()))
 			result, err := f.reconcileRunner()
 			require.NoError(t, err)
 			require.Positive(t, result.RequeueAfter)
 			require.Contains(t, f.runner().Finalizers, ephemeralRunnerFinalizerName)
 
-			set := new(v1alpha1.EphemeralRunnerSet)
-			require.NoError(t, f.c.Get(t.Context(), client.ObjectKeyFromObject(f.set), set))
-			set.Spec.PatchID++
-			require.NoError(t, f.c.Update(t.Context(), set))
+			if name == "queued" {
+				runner := f.runner()
+				controllerutil.RemoveFinalizer(runner, ephemeralRunnerActionsFinalizerName)
+				require.NoError(t, f.c.Update(t.Context(), runner))
+			}
+			require.Equal(t, "1", f.runner().Annotations[AnnotationKeyPatchID])
 			_, err = f.reconcileSet()
 			require.NoError(t, err)
 			var runners v1alpha1.EphemeralRunnerList
 			require.NoError(t, f.c.List(t.Context(), &runners, client.InNamespace(f.set.Namespace)))
-			if reply == nil {
+			if name == "released" {
 				require.Len(t, runners.Items, 2)
 			} else {
 				require.Len(t, runners.Items, 1)
@@ -181,7 +186,7 @@ func TestRunnerLinkedPodCleanupWaitsForDeadline(t *testing.T) {
 
 	wait, err := f.runnerController.cleanupRunnerLinkedPods(ctx, f.runner(), logr.Discard())
 	require.NoError(t, err)
-	require.Greater(t, wait, 59*time.Minute)
+	require.Equal(t, podDeletionRecheckInterval, wait)
 	require.Zero(t, *forced)
 
 	podDeletionDeadlineMargin = 0
@@ -189,6 +194,34 @@ func TestRunnerLinkedPodCleanupWaitsForDeadline(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, wait)
 	require.Equal(t, 1, *forced)
+}
+
+func TestRunnerLinkedPodRequeuesWhenBoundDuringDelete(t *testing.T) {
+	f := newUnrecordedRunnerIDFixture(t, 0)
+	ctx := t.Context()
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "workflow", Namespace: f.runnerKey.Namespace,
+			Labels: map[string]string{"runner-pod": f.runnerKey.Name},
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "job", Image: "busybox"}}},
+	}
+	require.NoError(t, f.c.Create(ctx, pod))
+	f.runnerController.Client = interceptor.NewClient(f.c, interceptor.Funcs{
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			current := new(corev1.Pod)
+			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(obj), current))
+			current.Spec.NodeName = "node"
+			current.Finalizers = append(current.Finalizers, "test.actions.github.com/kubelet")
+			require.NoError(t, c.Update(ctx, current))
+			return c.Delete(ctx, current, opts...)
+		},
+	})
+	wait, err := f.runnerController.cleanupRunnerLinkedPods(ctx, f.runner(), logr.Discard())
+	require.NoError(t, err)
+	require.Equal(t, podDeletionRecheckInterval, wait)
+	require.NoError(t, f.c.Get(ctx, client.ObjectKeyFromObject(pod), pod))
+	require.False(t, pod.DeletionTimestamp.IsZero())
 }
 
 func TestCrashedAndFinishedRunnerPodsAreRecheckedAtDeadline(t *testing.T) {
@@ -264,7 +297,7 @@ func TestRunnerOfTerminatingPodIsCheckedAgainWhenItsGracePeriodEnds(t *testing.T
 	}
 }
 
-func TestStuckPodIsForceDeletedWhenTheCacheHasNotSeenIt(t *testing.T) {
+func TestFailedForceDeleteRetriesEvenWhenCacheMissesPod(t *testing.T) {
 	f := newUnrecordedRunnerIDFixture(t, 0)
 	_, err := f.reconcileRunner()
 	require.NoError(t, err)
@@ -273,6 +306,7 @@ func TestStuckPodIsForceDeletedWhenTheCacheHasNotSeenIt(t *testing.T) {
 	require.NoError(t, f.c.Delete(t.Context(), f.runner()))
 
 	var forced int
+	fail := true
 	f.runnerController.Client = interceptor.NewClient(f.c, interceptor.Funcs{
 		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 			if _, ok := obj.(*corev1.Pod); ok {
@@ -284,6 +318,10 @@ func TestStuckPodIsForceDeletedWhenTheCacheHasNotSeenIt(t *testing.T) {
 			var o client.DeleteOptions
 			o.ApplyOptions(opts)
 			if o.GracePeriodSeconds != nil && *o.GracePeriodSeconds == 0 && *o.Preconditions.UID == "runner-pod-uid" {
+				if fail {
+					fail = false
+					return errors.New("injected force delete failure")
+				}
 				forced++
 			}
 			return c.Delete(ctx, obj, opts...)
@@ -291,9 +329,90 @@ func TestStuckPodIsForceDeletedWhenTheCacheHasNotSeenIt(t *testing.T) {
 	})
 
 	_, err = f.reconcileRunner()
+	require.Error(t, err)
+	require.NotNil(t, f.runner())
+	_, err = f.reconcileRunner()
 	require.NoError(t, err)
 	require.Nil(t, f.runner())
 	require.Equal(t, 1, forced, "the pod checked through the API must be force deleted, whatever the cache shows")
+	require.Equal(t, []int64{unrecordedTestRunnerID}, f.removals)
+}
+
+func TestRunnerOfZeroGracePodChecksActionsWithoutDeletingPod(t *testing.T) {
+	f := newUnrecordedRunnerIDFixture(t, 0)
+	forced := f.recordForceDeletes(0)
+	_, err := f.reconcileRunner()
+	require.NoError(t, err)
+	f.holdPodTerminating()
+	pod := f.pod()
+	var zero int64
+	pod.DeletionGracePeriodSeconds = &zero
+	require.NoError(t, f.c.Update(t.Context(), pod))
+
+	podDeletionDeadlineMargin = time.Hour
+	result, err := f.reconcileRunner()
+	require.NoError(t, err)
+	require.Positive(t, result.RequeueAfter)
+	require.True(t, f.runner().DeletionTimestamp.IsZero())
+
+	podDeletionDeadlineMargin = 0
+	_, err = f.reconcileRunner()
+	require.NoError(t, err)
+	require.False(t, f.runner().DeletionTimestamp.IsZero())
+	result, err = f.reconcileRunner()
+	require.NoError(t, err)
+	require.Equal(t, busyRunnerRequeueInterval, result.RequeueAfter)
+	require.Contains(t, f.runner().Finalizers, ephemeralRunnerActionsFinalizerName)
+	require.Empty(t, f.queue.queued())
+	f.reply = nil
+	_, err = f.reconcileRunner()
+	require.NoError(t, err)
+	require.Nil(t, f.runner())
+	require.Zero(t, *forced)
+	require.Equal(t, pod.Finalizers, f.pod().Finalizers)
+}
+
+func TestCleanupRetrySkipsReplacementRunnerPod(t *testing.T) {
+	for _, state := range []string{"live", "overdue"} {
+		t.Run(state, func(t *testing.T) {
+			f := newUnrecordedRunnerIDFixture(t, 0)
+			f.recordForceDeletes(1)
+			_, err := f.reconcileRunner()
+			require.NoError(t, err)
+			f.holdPodTerminating()
+			f.reply = nil
+			require.NoError(t, f.c.Delete(t.Context(), f.runner()))
+			_, err = f.reconcileRunner()
+			require.Error(t, err)
+
+			pod := f.pod()
+			pod.UID = "replacement"
+			require.NoError(t, f.c.Update(t.Context(), pod))
+			var deletes int
+			podClient := interceptor.NewClient(f.c, interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					err := c.Get(ctx, key, obj, opts...)
+					if pod, ok := obj.(*corev1.Pod); ok && state == "live" {
+						pod.DeletionTimestamp = nil
+					}
+					return err
+				},
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					if _, ok := obj.(*corev1.Pod); ok {
+						deletes++
+					}
+					return c.Delete(ctx, obj, opts...)
+				},
+			})
+			f.runnerController.Client = podClient
+			f.runnerController.APIReader = podClient
+			_, err = f.reconcileRunner()
+			require.NoError(t, err)
+			require.Nil(t, f.runner())
+			require.Zero(t, deletes)
+			require.Equal(t, []int64{unrecordedTestRunnerID}, f.removals)
+		})
+	}
 }
 
 func TestRunnerOfPodJustPastItsDeadlineIsGivenTheClockSkewMargin(t *testing.T) {
