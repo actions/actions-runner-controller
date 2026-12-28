@@ -352,6 +352,20 @@ func (r *AutoscalingRunnerSetReconciler) Reconcile(ctx context.Context, req ctrl
 			return ctrl.Result{}, err
 		}
 		if gone {
+			// There is no listener until the re-registration succeeds, and losing
+			// one does not bump metadata.generation. Report it here, or the scale
+			// set would keep claiming to be running while registration fails.
+			if err := r.updateStatus(
+				ctx,
+				&autoscalingRunnerSet,
+				v1alpha1.AutoscalingRunnerSetPhasePending,
+				autoscalingRunnerSet.Status.ObservedGeneration,
+				log,
+			); err != nil {
+				log.Error(err, "Failed to update autoscaling runner set status before registering the runner scale set again")
+				return ctrl.Result{}, err
+			}
+
 			recordedID := autoscalingRunnerSet.Annotations[runnerScaleSetIDAnnotationKey]
 			log.Info("Recorded runner scale set no longer exists on the Actions service. Registering it again before creating the listener")
 			result, err := r.createRunnerScaleSet(ctx, &autoscalingRunnerSet, log)

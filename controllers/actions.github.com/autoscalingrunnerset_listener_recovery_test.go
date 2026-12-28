@@ -2,6 +2,7 @@ package actionsgithubcom
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"sync/atomic"
 
@@ -33,7 +34,7 @@ var _ = Describe("AutoscalingListener whose runner scale set is gone", func() {
 		autoscalingNS, mgr := createNamespace(GinkgoT(), k8sClient)
 		configSecret := createDefaultSecret(GinkgoT(), k8sClient, autoscalingNS.Name)
 
-		var scaleSetDeleted atomic.Bool
+		var scaleSetDeleted, registrationRejected atomic.Bool
 		builder := ResourceBuilder{
 			ResourceCache: newTestResourceCache(),
 			SecretResolver: secretresolver.New(mgr.GetClient(), scalefake.NewMultiClient(
@@ -47,7 +48,12 @@ var _ = Describe("AutoscalingListener whose runner scale set is gone", func() {
 							return &scaleset.RunnerScaleSet{ID: runnerScaleSetID, Name: "test-asrs", RunnerGroupID: 1, RunnerGroupName: "testgroup"}, nil
 						}),
 						scalefake.WithGetRunnerScaleSet(nil, nil),
-						scalefake.WithCreateRunnerScaleSet(&scaleset.RunnerScaleSet{ID: replacementRunnerScaleSetID, Name: "test-asrs", RunnerGroupID: 1, RunnerGroupName: "testgroup"}, nil),
+						scalefake.WithCreateRunnerScaleSetFunc(func(_ context.Context, _ *scaleset.RunnerScaleSet) (*scaleset.RunnerScaleSet, error) {
+							if registrationRejected.Load() {
+								return nil, errors.New("registration rejected")
+							}
+							return &scaleset.RunnerScaleSet{ID: replacementRunnerScaleSetID, Name: "test-asrs", RunnerGroupID: 1, RunnerGroupName: "testgroup"}, nil
+						}),
 						scalefake.WithDeleteRunnerScaleSet(nil),
 					),
 				),
@@ -118,8 +124,18 @@ var _ = Describe("AutoscalingListener whose runner scale set is gone", func() {
 		).Should(Succeed(), "the listener and its pod should be running against the original scale set")
 		originalListenerUID := listener.UID
 
+		phase := func() (v1alpha1.AutoscalingRunnerSetPhase, error) {
+			current := new(v1alpha1.AutoscalingRunnerSet)
+			err := k8sClient.Get(ctx, client.ObjectKeyFromObject(autoscalingRunnerSet), current)
+			return current.Status.Phase, err
+		}
+		Eventually(phase, autoscalingRunnerSetTestTimeout, autoscalingRunnerSetTestInterval).
+			Should(Equal(v1alpha1.AutoscalingRunnerSetPhaseRunning))
+
 		// The scale set is deleted on the Actions service side, and the next
-		// listener pod fails to create its session because of it.
+		// listener pod fails to create its session because of it. Registering it
+		// again fails at first.
+		registrationRejected.Store(true)
 		scaleSetDeleted.Store(true)
 		pod.Status.ContainerStatuses = []corev1.ContainerStatus{
 			{
@@ -130,6 +146,10 @@ var _ = Describe("AutoscalingListener whose runner scale set is gone", func() {
 			},
 		}
 		Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed(), "failed to report the listener container as terminated")
+
+		Eventually(phase, autoscalingRunnerSetTestTimeout, autoscalingRunnerSetTestInterval).
+			Should(Equal(v1alpha1.AutoscalingRunnerSetPhasePending), "a scale set without a listener should not report that it is running")
+		registrationRejected.Store(false)
 
 		Eventually(
 			func(g Gomega) {
@@ -150,6 +170,7 @@ var _ = Describe("AutoscalingListener whose runner scale set is gone", func() {
 					"the rebuilt listener should use the new scale set ID")
 
 				g.Expect(k8sClient.Get(ctx, listenerKey, new(corev1.Pod))).To(Succeed(), "the rebuilt listener should have a pod")
+				g.Expect(phase()).To(Equal(v1alpha1.AutoscalingRunnerSetPhaseRunning), "the scale set should be running again")
 			},
 			autoscalingRunnerSetTestTimeout,
 			autoscalingRunnerSetTestInterval,
