@@ -199,10 +199,63 @@ func TestRunnerOfPodJustPastItsDeadlineIsGivenTheClockSkewMargin(t *testing.T) {
 	require.NoError(t, err)
 	f.holdPodTerminating()
 	podDeletionDeadlineMargin = time.Minute
+	deadline := f.pod().DeletionTimestamp.Add(podDeletionDeadlineMargin)
 
+	before := time.Now()
 	result, err := f.reconcileRunner()
+	after := time.Now()
 	require.NoError(t, err)
-	require.Greater(t, result.RequeueAfter, 59*time.Second, "the runner must be checked again once the margin has passed")
+	require.GreaterOrEqual(t, result.RequeueAfter, deadline.Sub(after), "the runner must be checked again once the margin has passed")
+	require.LessOrEqual(t, result.RequeueAfter, deadline.Sub(before))
 	require.True(t, f.runner().DeletionTimestamp.IsZero())
 	require.Empty(t, f.removals)
+}
+
+func TestCleanupDoesNotDeleteAReplacementOfTheStuckPod(t *testing.T) {
+	for name, gone := range map[string]error{
+		"conflict":  kerrors.NewConflict(corev1.Resource("pods"), "runner", errors.New("uid mismatch")),
+		"not found": kerrors.NewNotFound(corev1.Resource("pods"), "runner"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newUnrecordedRunnerIDFixture(t, 0)
+			_, err := f.reconcileRunner()
+			require.NoError(t, err)
+			f.holdPodTerminating()
+			f.reply = nil
+			require.NoError(t, f.c.Delete(t.Context(), f.runner()))
+
+			// The checked pod is gone by the time it is force deleted, and the
+			// cache shows a live pod by the same name.
+			var otherDeletes int
+			f.runnerController.Client = interceptor.NewClient(f.c, interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if err := c.Get(ctx, key, obj, opts...); err != nil {
+						return err
+					}
+					if pod, ok := obj.(*corev1.Pod); ok {
+						pod.UID = "replacement-pod-uid"
+						pod.DeletionTimestamp = nil
+					}
+					return nil
+				},
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					if _, ok := obj.(*corev1.Pod); !ok {
+						return c.Delete(ctx, obj, opts...)
+					}
+					var o client.DeleteOptions
+					o.ApplyOptions(opts)
+					if o.GracePeriodSeconds != nil && *o.GracePeriodSeconds == 0 && *o.Preconditions.UID == "runner-pod-uid" {
+						return gone
+					}
+					otherDeletes++
+					return nil
+				},
+			})
+
+			_, err = f.reconcileRunner()
+			require.NoError(t, err)
+			require.Nil(t, f.runner(), "finalization should complete")
+			require.Zero(t, otherDeletes, "a replacement of the stuck pod must not be deleted")
+		})
+	}
 }

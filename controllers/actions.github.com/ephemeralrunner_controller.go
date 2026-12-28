@@ -583,21 +583,20 @@ func (r *EphemeralRunnerReconciler) deleteEphemeralRunnerOrPod(ctx context.Conte
 }
 
 func (r *EphemeralRunnerReconciler) cleanupResources(ctx context.Context, ephemeralRunner *v1alpha1.EphemeralRunner, stuckPod *corev1.Pod, log logr.Logger) error {
-	if stuckPod != nil {
-		// The pod checked when the runner was removed, not a cached copy. Only
-		// drops the API object: a kubelet that comes back finds the pod gone and
-		// kills whatever is left of it.
+	log.Info("Cleaning up the runner pod")
+	pod := new(corev1.Pod)
+	err := r.Get(ctx, types.NamespacedName{Namespace: ephemeralRunner.Namespace, Name: ephemeralRunner.Name}, pod)
+	switch {
+	case stuckPod != nil:
+		// The pod checked when the runner was removed, pinned to its UID. The
+		// cached pod is no newer, and is not deleted by name, which could hit a
+		// replacement. Only drops the API object: a kubelet that comes back finds
+		// the pod gone and kills whatever is left of it.
 		log.Info("Force deleting the runner pod stuck terminating past its deletion deadline", "nodeName", stuckPod.Spec.NodeName)
 		uid := stuckPod.UID
 		if err := r.Delete(ctx, stuckPod, client.GracePeriodSeconds(0), client.Preconditions{UID: &uid}); err != nil && !kerrors.IsNotFound(err) && !kerrors.IsConflict(err) {
 			return fmt.Errorf("failed to force delete pod: %w", err)
 		}
-	}
-
-	log.Info("Cleaning up the runner pod")
-	pod := new(corev1.Pod)
-	err := r.Get(ctx, types.NamespacedName{Namespace: ephemeralRunner.Namespace, Name: ephemeralRunner.Name}, pod)
-	switch {
 	case err == nil:
 		if pod.DeletionTimestamp.IsZero() {
 			log.Info("Deleting the runner pod")
