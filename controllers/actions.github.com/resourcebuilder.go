@@ -272,8 +272,10 @@ func (b *ResourceBuilder) newScaleSetListenerConfig(autoscalingListener *v1alpha
 	}
 
 	vault := autoscalingListener.Spec.VaultConfig
-	if vault == nil {
+	if vault == nil || vault.Type == "" {
 		config.AppConfig = appConfig
+	} else if vault.AzureKeyVault == nil {
+		return nil, fmt.Errorf("azureKeyVault config is required for vault type %q", vault.Type)
 	} else {
 		config.VaultType = vault.Type
 		config.VaultLookupKey = autoscalingListener.Spec.GitHubConfigSecret

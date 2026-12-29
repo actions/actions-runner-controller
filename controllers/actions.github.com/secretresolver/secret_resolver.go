@@ -212,6 +212,9 @@ func (sr *SecretResolver) resolverForObject(ctx context.Context, obj object.Acti
 
 	switch vaultConfig.Type {
 	case vault.VaultTypeAzureKeyVault:
+		if vaultConfig.AzureKeyVault == nil {
+			return nil, fmt.Errorf("azureKeyVault config is required for vault type %q", vaultConfig.Type)
+		}
 		akv, err := azurekeyvault.New(azurekeyvault.Config{
 			TenantID:        vaultConfig.AzureKeyVault.TenantID,
 			ClientID:        vaultConfig.AzureKeyVault.ClientID,

@@ -150,3 +150,17 @@ func TestMetadataPropagationWithoutAnnotations(t *testing.T) {
 		})
 	}
 }
+
+func TestNewScaleSetListenerConfigAzureKeyVaultWithoutConfig(t *testing.T) {
+	listener := &v1alpha1.AutoscalingListener{
+		ObjectMeta: metav1.ObjectMeta{Name: "listener", Namespace: "ns"},
+		Spec: v1alpha1.AutoscalingListenerSpec{
+			GitHubConfigURL:    "https://github.com/org/repo",
+			GitHubConfigSecret: "github-config",
+			VaultConfig:        &v1alpha1.VaultConfig{Type: "azure_key_vault"},
+		},
+	}
+	var b ResourceBuilder
+	_, err := b.newScaleSetListenerConfig(listener, nil, nil, "")
+	require.ErrorContains(t, err, "azureKeyVault config is required")
+}

@@ -133,3 +133,17 @@ func TestGetActionsServiceTagsEveryMissingDependency(t *testing.T) {
 		})
 	}
 }
+
+func TestResolverForObjectAzureKeyVaultWithoutConfig(t *testing.T) {
+	ars := &v1alpha1.AutoscalingRunnerSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "ars", Namespace: "ns"},
+		Spec: v1alpha1.AutoscalingRunnerSetSpec{
+			GitHubConfigSecret: "github-config",
+			VaultConfig:        &v1alpha1.VaultConfig{Type: vault.VaultTypeAzureKeyVault},
+		},
+	}
+	sr := New(fake.NewClientBuilder().WithScheme(clientgoscheme.Scheme).Build(), nil)
+	if _, err := sr.resolverForObject(context.Background(), ars); err == nil {
+		t.Fatal("expected an error for azure_key_vault without azureKeyVault config")
+	}
+}
