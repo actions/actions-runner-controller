@@ -170,9 +170,9 @@ func TestEphemeralRunnersByState_TerminatedDoesNotAliasBackingArrays(t *testing.
 
 	// Reuses the spare slot that an aliasing concatenation would have written
 	// the failed runner into.
-	state.finished = append(state.finished, &v1alpha1.EphemeralRunner{
+	state.finished = append(state.finished, cachedEphemeralRunner{shared: &v1alpha1.EphemeralRunner{
 		ObjectMeta: metav1.ObjectMeta{Name: "succeeded-d"},
-	})
+	}})
 
 	assert.Contains(t, runnerNames(terminated), "failed",
 		"terminated() must own its backing array: appending to state.finished overwrote a runner in the slice already returned to the caller")
@@ -239,13 +239,13 @@ func TestEphemeralRunnerSetOutdatedForAppliedRevision(t *testing.T) {
 	assert.False(t, ephemeralRunnerSetOutdatedForAppliedRevision(nil))
 }
 
-func runnerNames(runners []*v1alpha1.EphemeralRunner) []string {
+func runnerNames(runners []cachedEphemeralRunner) []string {
 	if len(runners) == 0 {
 		return nil
 	}
 	names := make([]string, 0, len(runners))
 	for _, runner := range runners {
-		names = append(names, runner.Name)
+		names = append(names, runner.name())
 	}
 	return names
 }
