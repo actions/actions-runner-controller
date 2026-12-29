@@ -96,7 +96,7 @@ func TestUpdateStatusStaleOutdatedRunnersNeverSetTheOutdatedPhase(t *testing.T) 
 			}
 
 			list := &v1alpha1.EphemeralRunnerList{Items: []v1alpha1.EphemeralRunner{legacyRunner()}}
-			state := newEphemeralRunnersByStates(list, tt.appliedRevision)
+			state := newEphemeralRunnersByStates(list, tt.appliedRevision, logr.Discard())
 
 			require.NoError(t, reconciler.updateStatus(context.Background(), ephemeralRunnerSet, state, logr.Discard()))
 

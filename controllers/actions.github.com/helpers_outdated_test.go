@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/actions/actions-runner-controller/apis/actions.github.com/v1alpha1"
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -92,7 +93,7 @@ func TestNewEphemeralRunnersByStates_OutdatedIsRevisionScoped(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			list := &v1alpha1.EphemeralRunnerList{Items: tt.runners}
-			state := newEphemeralRunnersByStates(list, tt.appliedRevision)
+			state := newEphemeralRunnersByStates(list, tt.appliedRevision, logr.Discard())
 
 			assert.Equal(t, tt.wantOutdatedNames, runnerNames(state.outdated))
 			assert.Equal(t, tt.wantStaleOutdatedName, runnerNames(state.staleOutdated))
@@ -117,7 +118,7 @@ func TestEphemeralRunnersByState_TerminatedIncludesStaleOutdated(t *testing.T) {
 		},
 	}}
 
-	state := newEphemeralRunnersByStates(list, 5)
+	state := newEphemeralRunnersByStates(list, 5, logr.Discard())
 
 	assert.ElementsMatch(t,
 		[]string{"succeeded", "failed", "current", "stale"},
@@ -157,7 +158,7 @@ func TestEphemeralRunnersByState_TerminatedDoesNotAliasBackingArrays(t *testing.
 		},
 	}}
 
-	state := newEphemeralRunnersByStates(list, 0)
+	state := newEphemeralRunnersByStates(list, 0, logr.Discard())
 
 	// Asserted rather than assumed: if the classifier ever stops leaving spare
 	// capacity, the concatenation is forced to allocate, no aliasing is possible
