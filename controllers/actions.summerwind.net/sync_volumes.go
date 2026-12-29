@@ -40,6 +40,9 @@ func syncVolumes(ctx context.Context, c client.Client, log logr.Logger, ns strin
 			// Perhaps you can just wrap this in a finalizer here.
 			if pvc.Labels[labelKeyRunnerStatefulSetName] == "" {
 				updated := pvc.DeepCopy()
+				if updated.Labels == nil {
+					updated.Labels = map[string]string{}
+				}
 				updated.Labels[labelKeyRunnerStatefulSetName] = sts.Name
 				if err := c.Update(ctx, updated); err != nil {
 					return nil, err
