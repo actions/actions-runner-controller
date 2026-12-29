@@ -177,8 +177,11 @@ func (r *EphemeralRunnerReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 				runnerID = id
 
 				if runnerID != 0 {
-					removed, pod, err := r.removeRunnerOfLivePod(ctx, &ephemeralRunner, runnerID, getActionsClient, log)
+					removed, pod, wait, err := r.removeRunnerOfLivePod(ctx, &ephemeralRunner, runnerID, getActionsClient, log)
 					switch {
+					case wait > 0:
+						log.Info("Runner pod is terminating, checking for a lost node at its deletion deadline", "requeueAfter", wait)
+						return ctrl.Result{RequeueAfter: wait}, nil
 					case errors.Is(err, scaleset.JobStillRunningError):
 						log.Info("Runner is still running a job, keeping its pod", "runnerId", runnerID, "requeueAfter", busyRunnerRequeueInterval)
 						return ctrl.Result{RequeueAfter: busyRunnerRequeueInterval}, nil
@@ -1214,11 +1217,12 @@ func runnerIDFromJITSecret(secret *corev1.Secret) (int, error) {
 // The service refuses to remove a runner that is executing a job, and that
 // refusal is returned as scaleset.JobStillRunningError so the pod can be kept.
 // Nothing here waits on the service when the pod is gone, being deleted, or
-// has nothing left running, unless the pod is stuck terminating, which is
-// returned so it can be force deleted once the runner is removed.
-func (r *EphemeralRunnerReconciler) removeRunnerOfLivePod(ctx context.Context, ephemeralRunner *v1alpha1.EphemeralRunner, runnerID int, getActionsClient func() (multiclient.Client, error), log logr.Logger) (removed bool, stuckPod *corev1.Pod, err error) {
+// has nothing left running. A bound pod still reporting a live runner is
+// rechecked at its deletion deadline, then returned for force deletion once
+// the service releases the runner.
+func (r *EphemeralRunnerReconciler) removeRunnerOfLivePod(ctx context.Context, ephemeralRunner *v1alpha1.EphemeralRunner, runnerID int, getActionsClient func() (multiclient.Client, error), log logr.Logger) (removed bool, stuckPod *corev1.Pod, wait time.Duration, err error) {
 	if r.APIReader == nil {
-		return false, nil, errors.New("APIReader is not configured, cannot confirm the runner pod state without reading through the cache")
+		return false, nil, 0, errors.New("APIReader is not configured, cannot confirm the runner pod state without reading through the cache")
 	}
 
 	// The cache can miss a newly created pod or still show its terminated
@@ -1226,32 +1230,35 @@ func (r *EphemeralRunnerReconciler) removeRunnerOfLivePod(ctx context.Context, e
 	pod := new(corev1.Pod)
 	if err := r.APIReader.Get(ctx, types.NamespacedName{Namespace: ephemeralRunner.Namespace, Name: ephemeralRunner.Name}, pod); err != nil {
 		if kerrors.IsNotFound(err) {
-			return false, nil, nil
+			return false, nil, 0, nil
 		}
-		return false, nil, fmt.Errorf("failed to get the runner pod: %w", err)
+		return false, nil, 0, fmt.Errorf("failed to get the runner pod: %w", err)
 	}
 
 	untilDeadline, terminating := untilPodDeletionDeadline(pod)
-	if terminating && untilDeadline <= 0 {
+	if terminating {
+		if untilDeadline > 0 {
+			return false, nil, untilDeadline, nil
+		}
 		stuckPod = pod
 	}
 	if stuckPod == nil && (!pod.DeletionTimestamp.IsZero() || podTerminated(pod)) {
-		return false, nil, nil
+		return false, nil, 0, nil
 	}
 
 	actionsClient, err := getActionsClient()
 	if err != nil {
-		return false, nil, fmt.Errorf("failed to get actions client: %w", err)
+		return false, nil, 0, fmt.Errorf("failed to get actions client: %w", err)
 	}
 
 	if err := actionsClient.RemoveRunner(ctx, int64(runnerID)); err != nil {
 		if !errors.Is(err, scaleset.RunnerNotFoundError) && !errors.Is(err, scaleset.NotFoundError) {
-			return false, nil, err
+			return false, nil, 0, err
 		}
 		log.Info("Runner is already removed from the service", "runnerId", runnerID)
 	}
 
-	return true, stuckPod, nil
+	return true, stuckPod, 0, nil
 }
 
 // SetupWithManager sets up the controller with the Manager.
