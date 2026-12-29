@@ -188,7 +188,6 @@ func TestDeletingRunnerStopsWaitingWhenItsTerminatingPodReportsTheRunnerStopped(
 	require.Equal(t, unrecordedTestRunnerID, f.queue.queued()[0].runnerID)
 }
 
-
 func TestRunnerOfTerminatingPodIsCheckedAgainWhenItsGracePeriodEnds(t *testing.T) {
 	for name, phase := range map[string]corev1.PodPhase{"running": "", "pending without status": corev1.PodPending, "failed without status": corev1.PodFailed} {
 		t.Run(name, func(t *testing.T) {
