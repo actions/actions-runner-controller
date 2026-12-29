@@ -46,6 +46,8 @@ for config in /etc/docker/daemon.json; do
 done
 
 log.debug 'Starting Docker daemon'
+# These outlive dockerd when the container stops, and dockerd will not start while they name a live PID.
+sudo find /run /var/run \( -name 'docker*.pid' -o -name 'containerd.pid' \) -delete
 sudo /usr/bin/dockerd &
 
 log.debug 'Waiting for processes to be running...'
