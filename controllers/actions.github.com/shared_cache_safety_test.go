@@ -34,7 +34,7 @@ func TestEphemeralRunnerDeletePathsDoNotMutateInput(t *testing.T) {
 		runner := newRunner()
 		want := runner.DeepCopy()
 		r := &EphemeralRunnerSetReconciler{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(newRunner()).Build()}
-		require.NoError(t, r.deleteEphemeralRunnersInBatches(context.Background(), []*v1alpha1.EphemeralRunner{runner}, logr.Discard()))
+		require.NoError(t, r.deleteEphemeralRunnersInBatches(context.Background(), []cachedEphemeralRunner{{shared: runner}}, logr.Discard()))
 		assert.Equal(t, want, runner)
 	})
 
@@ -43,7 +43,7 @@ func TestEphemeralRunnerDeletePathsDoNotMutateInput(t *testing.T) {
 		runner.Status.RunnerID = 1
 		want := runner.DeepCopy()
 		r := &EphemeralRunnerSetReconciler{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(runner.DeepCopy()).Build()}
-		ok, err := r.deleteEphemeralRunnerWithActionsClient(context.Background(), runner, scalefake.NewClient(), logr.Discard())
+		ok, err := r.deleteEphemeralRunnerWithActionsClient(context.Background(), cachedEphemeralRunner{shared: runner}, scalefake.NewClient(), logr.Discard())
 		require.NoError(t, err)
 		assert.True(t, ok)
 		assert.Equal(t, want, runner)

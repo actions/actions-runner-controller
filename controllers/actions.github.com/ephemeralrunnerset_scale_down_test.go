@@ -48,7 +48,7 @@ func TestScaleDownDoesNotRemoveADeletingRunnerAgain(t *testing.T) {
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(runner), cached))
 	stale := cached.DeepCopy()
 
-	ok, err := r.deleteEphemeralRunnerWithActionsClient(ctx, cached, service, logr.Discard())
+	ok, err := r.deleteEphemeralRunnerWithActionsClient(ctx, cachedEphemeralRunner{shared: cached}, service, logr.Discard())
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.Equal(t, []int64{7}, removals)
@@ -57,7 +57,7 @@ func TestScaleDownDoesNotRemoveADeletingRunnerAgain(t *testing.T) {
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(runner), deleting))
 	require.False(t, deleting.DeletionTimestamp.IsZero())
 
-	ok, err = r.deleteEphemeralRunnerWithActionsClient(ctx, stale, service, logr.Discard())
+	ok, err = r.deleteEphemeralRunnerWithActionsClient(ctx, cachedEphemeralRunner{shared: stale}, service, logr.Discard())
 	require.NoError(t, err)
 	require.True(t, ok, "a runner already being deleted counts toward the scale down")
 	require.Equal(t, []int64{7}, removals, "the registration was removed twice")
