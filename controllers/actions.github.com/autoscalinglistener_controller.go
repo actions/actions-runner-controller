@@ -21,6 +21,8 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"path"
+	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -652,8 +654,17 @@ const podReasonDeletionByTaintManager = "DeletionByTaintManager"
 // replacement reuses, would keep the scale set without a listener. Before the
 // deadline it reports how long to wait, as no more events come from a lost node.
 // A pod deleted for any other reason is left to its kubelet.
+//
+// A listener on a partitioned node may still hold the scale set's message
+// session. Deleting its pod revokes its API token, so its next scale fails and
+// it exits, closing the session. That only holds for a pod-bound token, so a
+// pod whose template mounts another token is left alone too.
 func (r *AutoscalingListenerReconciler) releaseListenerPodOfLostNode(ctx context.Context, pod *corev1.Pod, log logr.Logger) (time.Duration, error) {
 	if !deletedByTaintManager(pod) {
+		return 0, nil
+	}
+	if !listenerTokenIsPodBound(pod) {
+		log.Info("Listener pod deleted by taint eviction does not use a pod-bound service account token, leaving it to its kubelet", "nodeName", pod.Spec.NodeName)
 		return 0, nil
 	}
 	untilDeadline, terminating := untilPodDeletionDeadline(pod, listenerContainerStatus(pod))
@@ -676,6 +687,50 @@ func deletedByTaintManager(pod *corev1.Pod) bool {
 	for _, condition := range pod.Status.Conditions {
 		if condition.Type == corev1.DisruptionTarget {
 			return condition.Status == corev1.ConditionTrue && condition.Reason == podReasonDeletionByTaintManager
+		}
+	}
+	return false
+}
+
+// serviceAccountTokenPath is where rest.InClusterConfig, which the listener
+// uses, reads its API token.
+const serviceAccountTokenPath = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+
+// listenerTokenIsPodBound reports whether the listener container reads its API
+// token from a projected service account token. The kubelet requests those
+// bound to the pod, and the API server rejects them once the pod is gone. The
+// template can mount something else over the path, such as a long-lived token
+// Secret, which deleting the pod does not revoke.
+func listenerTokenIsPodBound(pod *corev1.Pod) bool {
+	var mount *corev1.VolumeMount
+	for i := range pod.Spec.Containers {
+		if pod.Spec.Containers[i].Name != autoscalingListenerContainerName {
+			continue
+		}
+		for j := range pod.Spec.Containers[i].VolumeMounts {
+			m := &pod.Spec.Containers[i].VolumeMounts[j]
+			dir := path.Clean(m.MountPath)
+			if dir != serviceAccountTokenPath && !strings.HasPrefix(serviceAccountTokenPath, dir+"/") {
+				continue
+			}
+			if mount == nil || len(dir) > len(path.Clean(mount.MountPath)) {
+				mount = m
+			}
+		}
+	}
+	if mount == nil {
+		return false
+	}
+
+	tokenFile := strings.TrimPrefix(path.Join(mount.SubPath, strings.TrimPrefix(serviceAccountTokenPath, path.Clean(mount.MountPath))), "/")
+	for _, volume := range pod.Spec.Volumes {
+		if volume.Name != mount.Name || volume.Projected == nil {
+			continue
+		}
+		for _, source := range volume.Projected.Sources {
+			if source.ServiceAccountToken != nil && source.ServiceAccountToken.Path == tokenFile {
+				return true
+			}
 		}
 	}
 	return false

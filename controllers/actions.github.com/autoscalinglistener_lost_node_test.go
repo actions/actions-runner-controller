@@ -2,6 +2,7 @@ package actionsgithubcom
 
 import (
 	"context"
+	"path"
 	"testing"
 	"time"
 
@@ -102,6 +103,17 @@ func newLostNodeListenerFixture(t *testing.T) *lostNodeListenerFixture {
 	pod.UID = "lost-listener-uid"
 	pod.Spec.NodeName = "lost-node"
 	pod.Finalizers = append(pod.Finalizers, kubeletFinalizer)
+	// What the ServiceAccount admission plugin adds to a pod that does not
+	// mount anything over the token path itself.
+	pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{
+		Name: "kube-api-access",
+		VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{
+			{ServiceAccountToken: &corev1.ServiceAccountTokenProjection{Path: "token"}},
+		}}},
+	})
+	pod.Spec.Containers[0].VolumeMounts = append(pod.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{
+		Name: "kube-api-access", MountPath: path.Dir(serviceAccountTokenPath), ReadOnly: true,
+	})
 	require.NoError(t, c.Update(t.Context(), pod))
 	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
 		Name:  autoscalingListenerContainerName,
@@ -182,6 +194,40 @@ func TestListenerPodIsNotForceDeletedWithoutTaintEviction(t *testing.T) {
 			result := f.reconcile()
 			require.Zero(t, result.RequeueAfter)
 			require.Zero(t, f.forced, "only a pod taint eviction deleted is known to be on a lost node")
+			require.NotNil(t, f.pod())
+		})
+	}
+}
+
+// Deleting the pod fences off a listener that is still running only by
+// revoking its pod-bound token. A token the template mounts over that path is
+// not revoked, so that pod is left to its kubelet.
+func TestListenerPodWithoutPodBoundTokenIsNotForceDeleted(t *testing.T) {
+	setPodDeletionDeadlineMargin(t, 0)
+	for name, mutate := range map[string]func(*corev1.Pod){
+		"secret over the token directory": func(pod *corev1.Pod) {
+			pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{
+				Name:         "long-lived-token",
+				VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "token"}},
+			})
+			pod.Spec.Containers[0].VolumeMounts = append(pod.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{
+				Name: "long-lived-token", MountPath: serviceAccountTokenPath, SubPath: "token",
+			})
+		},
+		"no token mounted": func(pod *corev1.Pod) {
+			pod.Spec.Containers[0].VolumeMounts = pod.Spec.Containers[0].VolumeMounts[:len(pod.Spec.Containers[0].VolumeMounts)-1]
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newLostNodeListenerFixture(t)
+			pod := f.pod()
+			mutate(pod)
+			require.NoError(t, f.c.Update(t.Context(), pod))
+			f.loseNode(podReasonDeletionByTaintManager)
+
+			result := f.reconcile()
+			require.Zero(t, result.RequeueAfter)
+			require.Zero(t, f.forced)
 			require.NotNil(t, f.pod())
 		})
 	}
