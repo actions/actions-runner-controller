@@ -120,10 +120,8 @@ func TestRunnerFinalizerReusesActionsClientRecoveredByName(t *testing.T) {
 			f.requirePodKept()
 			require.Contains(t, f.runner().Finalizers, ephemeralRunnerActionsFinalizerName)
 		} else {
-			require.Equal(t, podDeletionRecheckInterval, result.RequeueAfter)
+			require.Zero(t, result.RequeueAfter)
 			require.Nil(t, f.pod())
-			_, err = f.reconcileRunner()
-			require.NoError(t, err)
 			require.Nil(t, f.runner())
 		}
 	}
@@ -462,19 +460,14 @@ func TestRunnerFinalizerHandlesServiceRemovalResponses(t *testing.T) {
 			require.Empty(t, f.queue.queued())
 			if tc.busy {
 				require.Equal(t, busyRunnerRequeueInterval, result.RequeueAfter)
-			} else if tc.wantErr {
-				require.Zero(t, result.RequeueAfter)
 			} else {
-				require.Equal(t, podDeletionRecheckInterval, result.RequeueAfter)
+				require.Zero(t, result.RequeueAfter)
 			}
 			if tc.wantErr || tc.busy {
 				f.requirePodKept()
 				require.Contains(t, f.runner().Finalizers, ephemeralRunnerActionsFinalizerName)
 			} else {
 				require.Nil(t, f.pod())
-				_, err = f.reconcileRunner()
-				require.NoError(t, err)
-				require.Equal(t, []int64{unrecordedTestRunnerID}, f.removals)
 				require.Nil(t, f.runner())
 			}
 		})

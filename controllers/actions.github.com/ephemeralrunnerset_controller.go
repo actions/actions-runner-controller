@@ -243,7 +243,7 @@ func (r *EphemeralRunnerSetReconciler) Reconcile(ctx context.Context, req ctrl.R
 		return ctrl.Result{}, err
 	}
 
-	ephemeralRunnersByState := newEphemeralRunnersByStates(&ephemeralRunnerList, ephemeralRunnerSet.Status.AppliedActionableRevision, log)
+	ephemeralRunnersByState := newEphemeralRunnersByStates(&ephemeralRunnerList, ephemeralRunnerSet.Status.AppliedActionableRevision)
 
 	log.Info(
 		"Ephemeral runner counts",
@@ -335,7 +335,9 @@ func (r *EphemeralRunnerSetReconciler) Reconcile(ctx context.Context, req ctrl.R
 			return ctrl.Result{}, r.updateStatus(ctx, &ephemeralRunnerSet, ephemeralRunnersByState, log)
 		}
 
-		// Count deleting runners whose deregistration is not yet confirmed.
+		// Runners that are being deleted still exist and still hold their
+		// registration, so counting only the live ones would let the controller
+		// create replacements for runners that have not gone away yet.
 		scaleUpTotal := total + len(ephemeralRunnersByState.deleting)
 		log.Info("Scaling comparison", "current", total, "deleting", len(ephemeralRunnersByState.deleting), "desired", ephemeralRunnerSet.Spec.Replicas)
 		switch {
@@ -526,7 +528,7 @@ func (r *EphemeralRunnerSetReconciler) patchAppliedActionableRevisionStatus(ctx 
 		// Reconcile returns on that path before reaching updateStatus, and this
 		// function only runs while spec is ahead of applied, so nothing recomputes
 		// the phase and the set stays switched off until the next spec change.
-		state := newEphemeralRunnersByStates(ephemeralRunnerList, ephemeralRunnerSet.Status.AppliedActionableRevision, r.Log.WithValues("ephemeralrunnerset", key))
+		state := newEphemeralRunnersByStates(ephemeralRunnerList, ephemeralRunnerSet.Status.AppliedActionableRevision)
 
 		// Set the phase in both directions. This function returns early from
 		// Reconcile without reaching updateStatus, so leaving the phase untouched
@@ -777,7 +779,7 @@ func (r *EphemeralRunnerSetReconciler) cleanUpEphemeralRunners(ctx context.Conte
 		return true, 0, nil
 	}
 
-	ephemeralRunnerState := newEphemeralRunnersByStates(ephemeralRunnerList, ephemeralRunnerSet.Status.AppliedActionableRevision, log)
+	ephemeralRunnerState := newEphemeralRunnersByStates(ephemeralRunnerList, ephemeralRunnerSet.Status.AppliedActionableRevision)
 
 	log.Info(
 		"Clean up runner counts",
@@ -1308,18 +1310,11 @@ type ephemeralRunnersByState struct {
 // applied is classified as stale rather than outdated, so that updating the
 // runner spec clears the Outdated phase immediately instead of waiting for the
 // pre-update runners to disappear.
-func newEphemeralRunnersByStates(ephemeralRunnerList *v1alpha1.EphemeralRunnerList, appliedActionableRevision int64, log logr.Logger) *ephemeralRunnersByState {
+func newEphemeralRunnersByStates(ephemeralRunnerList *v1alpha1.EphemeralRunnerList, appliedActionableRevision int64) *ephemeralRunnersByState {
 	var ephemeralRunnerState ephemeralRunnersByState
 
 	for i := range ephemeralRunnerList.Items {
 		r := &ephemeralRunnerList.Items[i]
-		// The registration finalizer can also be removed when unregistration is only queued.
-		if !r.DeletionTimestamp.IsZero() &&
-			!controllerutil.ContainsFinalizer(r, ephemeralRunnerActionsFinalizerName) &&
-			(r.Annotations[removedRunnerPodUIDAnnotation] != "" || runnerSelfDeregistered(r)) {
-			log.Info("Skipping deregistered runner pending deletion", "runner", r.Name)
-			continue
-		}
 		patchID, err := strconv.Atoi(r.Annotations[AnnotationKeyPatchID])
 		if err == nil && patchID > ephemeralRunnerState.latestPatchID {
 			ephemeralRunnerState.latestPatchID = patchID
