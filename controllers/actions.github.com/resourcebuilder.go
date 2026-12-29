@@ -898,12 +898,10 @@ func (b *ResourceBuilder) newEphemeralRunnerPod(runner *v1alpha1.EphemeralRunner
 	maps.Copy(labels, runner.Labels)
 	maps.Copy(labels, runner.Spec.Labels)
 	labels["actions-ephemeral-runner"] = string(corev1.ConditionTrue)
-	labels[LabelKeyPodTemplateHash] = hash.FNVHashStringObjects(
-		FilterLabels(labels, LabelKeyRunnerTemplateHash),
-		annotations,
-		runner.Spec,
-		secret.Data,
-	)
+	// Only the secret data contributes to this value: FNVHashStringObjects
+	// resets the hasher for each argument, so passing more objects costs a full
+	// reflective dump of each one and then discards it.
+	labels[LabelKeyPodTemplateHash] = hash.FNVHashStringObjects(secret.Data)
 
 	objectMeta := metav1.ObjectMeta{
 		Name:        runner.Name,
