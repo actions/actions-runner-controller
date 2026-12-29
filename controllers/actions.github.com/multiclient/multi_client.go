@@ -104,6 +104,8 @@ type ClientForOptions struct {
 	Namespace       string
 	RootCAs         *x509.CertPool
 	ProxyFunc       func(*http.Request) (*url.URL, error)
+	// ProxyKey describes the settings behind ProxyFunc, which cannot be compared.
+	ProxyKey string
 }
 
 func (o *ClientForOptions) identifier() (string, error) {
@@ -116,7 +118,7 @@ func (o *ClientForOptions) identifier() (string, error) {
 	if o.Namespace == "" {
 		return "", fmt.Errorf("namespace is required to generate client identifier")
 	}
-	identifier := fmt.Sprintf("configURL:%q,namespace:%q,proxy:%t", o.GithubConfigURL, o.Namespace, o.ProxyFunc != nil)
+	identifier := fmt.Sprintf("configURL:%q,namespace:%q,proxy:%q", o.GithubConfigURL, o.Namespace, o.ProxyKey)
 
 	if o.AppConfig.Token != "" {
 		identifier += fmt.Sprintf(",token:%q,", o.AppConfig.Token)
