@@ -461,7 +461,7 @@ func (r *EphemeralRunnerReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	// more events come for it, so it is checked again at the deadline, and past
 	// it the runner is deleted: its finalizer keeps the runner while the service
 	// reports it running a job, and removes the pod once it is released.
-	untilDeadline, terminating := untilPodDeletionDeadline(pod)
+	untilDeadline, terminating := untilPodDeletionDeadline(pod, runnerContainerStatus(pod))
 	if terminating && untilDeadline <= 0 {
 		log.Info("Runner pod is stuck terminating past its deletion deadline, deleting the ephemeral runner", "deletionTimestamp", pod.DeletionTimestamp, "nodeName", pod.Spec.NodeName)
 		return ctrl.Result{}, client.IgnoreNotFound(r.Delete(ctx, &ephemeralRunner))
@@ -1235,7 +1235,7 @@ func (r *EphemeralRunnerReconciler) removeRunnerOfLivePod(ctx context.Context, e
 		return false, nil, 0, fmt.Errorf("failed to get the runner pod: %w", err)
 	}
 
-	untilDeadline, terminating := untilPodDeletionDeadline(pod)
+	untilDeadline, terminating := untilPodDeletionDeadline(pod, runnerContainerStatus(pod))
 	if terminating {
 		if untilDeadline > 0 {
 			return false, nil, untilDeadline, nil
@@ -1402,14 +1402,14 @@ func runnerContainerStatus(pod *corev1.Pod) *corev1.ContainerStatus {
 var podDeletionDeadlineMargin = 30 * time.Second
 
 // untilPodDeletionDeadline reports whether a pod is being deleted on a node
-// without its runner reporting that it stopped, and how long until its
-// deletion deadline. Only a kubelet holds a pod past it, and on a lost node it
-// never lets go.
-func untilPodDeletionDeadline(pod *corev1.Pod) (time.Duration, bool) {
+// without its main container, cs, reporting that it stopped, and how long until
+// its deletion deadline. Only a kubelet holds a pod past it, and on a lost node
+// it never lets go.
+func untilPodDeletionDeadline(pod *corev1.Pod, cs *corev1.ContainerStatus) (time.Duration, bool) {
 	if pod.DeletionTimestamp.IsZero() || pod.Spec.NodeName == "" {
 		return 0, false
 	}
-	if cs := runnerContainerStatus(pod); cs != nil && cs.State.Terminated != nil {
+	if cs != nil && cs.State.Terminated != nil {
 		return 0, false
 	}
 	return time.Until(pod.DeletionTimestamp.Add(podDeletionDeadlineMargin)), true
