@@ -159,6 +159,36 @@ func TestDeletingRunnerWaitsForTerminatingPodDeadline(t *testing.T) {
 	require.Empty(t, f.queue.queued())
 }
 
+func TestDeletingRunnerStopsWaitingWhenItsTerminatingPodReportsTheRunnerStopped(t *testing.T) {
+	f := newUnrecordedRunnerIDFixture(t, 0)
+	forced := f.recordForceDeletes(0)
+	_, err := f.reconcileRunner()
+	require.NoError(t, err)
+	f.holdPodTerminating()
+	require.NoError(t, f.c.Delete(t.Context(), f.runner()))
+
+	podDeletionDeadlineMargin = time.Hour
+	result, err := f.reconcileRunner()
+	require.NoError(t, err)
+	require.Greater(t, result.RequeueAfter, 59*time.Minute)
+
+	// A healthy kubelet reports the runner stopped before the deadline.
+	pod := f.pod()
+	pod.Status.ContainerStatuses[0].Ready = false
+	pod.Status.ContainerStatuses[0].State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1}}
+	require.NoError(t, f.c.Status().Update(t.Context(), pod))
+
+	result, err = f.reconcileRunner()
+	require.NoError(t, err)
+	require.Zero(t, result.RequeueAfter)
+	require.Nil(t, f.runner())
+	require.Empty(t, f.removals)
+	require.Zero(t, *forced)
+	require.Len(t, f.queue.queued(), 1)
+	require.Equal(t, unrecordedTestRunnerID, f.queue.queued()[0].runnerID)
+}
+
+
 func TestRunnerOfTerminatingPodIsCheckedAgainWhenItsGracePeriodEnds(t *testing.T) {
 	for name, phase := range map[string]corev1.PodPhase{"running": "", "pending without status": corev1.PodPending, "failed without status": corev1.PodFailed} {
 		t.Run(name, func(t *testing.T) {
