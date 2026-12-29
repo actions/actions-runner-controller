@@ -320,7 +320,7 @@ flowchart LR
     workflow["release-runners.yaml"] -- workflow_dispatch* --> workflow_b["release-runners.yaml"]
     subgraph repository: actions/actions-runner-controller
     runner_updates_check["arc-update-runners-scheduled.yaml"] -- "polls (daily)" --> runner_releases["actions/runner/releases"]
-    runner_updates_check -- creates --> runner_update_pr["PR: update /runner/VERSION"]****
+    runner_updates_check -- creates --> runner_update_pr["PR: update /runner/VERSION"]
     runner_update_pr --> runner_update_pr_merge{{"merge"}}
     runner_update_pr_merge -- triggers --> workflow["release-runners.yaml"]
     end
