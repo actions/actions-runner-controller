@@ -501,6 +501,10 @@ func collectPodsForOwners(ctx context.Context, c client.Client, log logr.Logger,
 		if err != nil {
 			return nil, err
 		}
+		if res == nil {
+			// getPodsForOwner already logged the invalid state.
+			return nil, nil
+		}
 
 		if res.templateHash == "" {
 			log.Info("validation error: runner pod owner must have template hash", "object", res.object)
