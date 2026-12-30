@@ -193,9 +193,9 @@ func TestPatchFinishedRunnerCleanupPatchIDStatusIsIdempotent(t *testing.T) {
 }
 
 func TestFinishedRunnersAccountedFor(t *testing.T) {
-	runners := []*v1alpha1.EphemeralRunner{
-		{ObjectMeta: metav1.ObjectMeta{Name: "runner-a"}},
-		{ObjectMeta: metav1.ObjectMeta{Name: "runner-b"}},
+	runners := []cachedEphemeralRunner{
+		{shared: &v1alpha1.EphemeralRunner{ObjectMeta: metav1.ObjectMeta{Name: "runner-a"}}},
+		{shared: &v1alpha1.EphemeralRunner{ObjectMeta: metav1.ObjectMeta{Name: "runner-b"}}},
 	}
 	for _, tc := range []struct {
 		name      string

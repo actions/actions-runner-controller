@@ -575,13 +575,13 @@ func (r *EphemeralRunnerSetReconciler) patchAppliedActionableRevisionStatus(ctx 
 // already excludes every job whose runner is being cleaned up. The names and
 // count come from the same spec snapshot; using a newer acknowledgement with an
 // older count could incorrectly bypass the stale-demand guard.
-func finishedRunnersAccountedFor(set *v1alpha1.EphemeralRunnerSet, finished []*v1alpha1.EphemeralRunner) bool {
+func finishedRunnersAccountedFor(set *v1alpha1.EphemeralRunnerSet, finished []cachedEphemeralRunner) bool {
 	completed := make(map[string]struct{}, len(set.Spec.CompletedRunnerNames))
 	for _, name := range set.Spec.CompletedRunnerNames {
 		completed[name] = struct{}{}
 	}
 	for _, runner := range finished {
-		if _, ok := completed[runner.Name]; !ok {
+		if _, ok := completed[runner.name()]; !ok {
 			return false
 		}
 	}
