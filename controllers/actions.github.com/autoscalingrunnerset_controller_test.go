@@ -11,8 +11,11 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -40,6 +43,22 @@ const (
 	autoscalingRunnerSetTestTimeout  = time.Second * 20
 	autoscalingRunnerSetTestInterval = time.Millisecond * 250
 )
+
+func TestCreateAutoscalingListenerRequeuesWhenAlreadyExists(t *testing.T) {
+	autoscalingRunnerSet, reconciler, c := outdatedFixture(t, v1alpha1.AutoscalingRunnerSetPhaseOutdated, 5, 4, "runner:rejected")
+	ctx := context.Background()
+	var ephemeralRunnerSet v1alpha1.EphemeralRunnerSet
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(autoscalingRunnerSet), &ephemeralRunnerSet))
+
+	result, err := reconciler.createAutoScalingListenerForRunnerSet(ctx, autoscalingRunnerSet, &ephemeralRunnerSet, logr.Discard())
+	require.NoError(t, err)
+	require.Empty(t, result)
+
+	// Try creating the listener again without observing the first creation.
+	result, err = reconciler.createAutoScalingListenerForRunnerSet(ctx, autoscalingRunnerSet, &ephemeralRunnerSet, logr.Discard())
+	require.NoError(t, err)
+	require.Positive(t, result.RequeueAfter)
+}
 
 var _ = Describe("Test AutoScalingRunnerSet controller", Ordered, func() {
 	var ctx context.Context
