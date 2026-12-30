@@ -535,6 +535,14 @@ func (r *AutoscalingListenerReconciler) Reconcile(ctx context.Context, req ctrl.
 			return ctrl.Result{}, err
 		}
 
+		// A pod that is already being deleted cannot be deleted again to recreate
+		// it or replace a dead listener, it has to finish terminating first.
+		if !listenerPod.DeletionTimestamp.IsZero() {
+			_ = r.publishRunningListener(&autoscalingListener, false) // If error is returned, we never published metrics so it is safe to ignore
+			requeueAfter, err := r.releaseListenerPodOfLostNode(ctx, &listenerPod, log)
+			return ctrl.Result{RequeueAfter: requeueAfter}, err
+		}
+
 		shouldReCreate := listenerPodSpecRequiresRecreation(&listenerPod, desiredPod)
 		if shouldReCreate {
 			log.Info("Listener pod dependency changed, recreating listener pod")
@@ -549,11 +557,6 @@ func (r *AutoscalingListenerReconciler) Reconcile(ctx context.Context, req ctrl.
 		if listenerPodIsDead(&listenerPod) {
 			logDeadListenerPod(&listenerPod, log)
 			return ctrl.Result{}, r.deleteListenerPod(ctx, &autoscalingListener, &listenerPod, log)
-		}
-
-		if !listenerPod.DeletionTimestamp.IsZero() {
-			requeueAfter, err := r.releaseListenerPodOfLostNode(ctx, &listenerPod, log)
-			return ctrl.Result{RequeueAfter: requeueAfter}, err
 		}
 
 		desiredLabels := r.filterAndMergeLabels(listenerPod.Labels, desiredPod.Labels)

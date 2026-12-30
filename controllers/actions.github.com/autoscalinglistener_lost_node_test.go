@@ -180,6 +180,30 @@ func TestListenerPodOfLostNodeIsForceDeletedPastItsDeadlineAndRecreated(t *testi
 	require.Empty(t, pod.Spec.NodeName)
 }
 
+// A listener spec that changed while the node was lost must not keep the pod
+// waiting on a delete that cannot finish.
+func TestDriftedListenerPodOfLostNodeIsForceDeleted(t *testing.T) {
+	f := newLostNodeListenerFixture(t)
+	f.loseNode(podReasonDeletionByTaintManager)
+	var listener v1alpha1.AutoscalingListener
+	require.NoError(t, f.c.Get(t.Context(), client.ObjectKeyFromObject(f.listener), &listener))
+	listener.Spec.Image = "listener:drifted"
+	require.NoError(t, f.c.Update(t.Context(), &listener))
+
+	setPodDeletionDeadlineMargin(t, time.Hour)
+	result := f.reconcile()
+	require.Greater(t, result.RequeueAfter, 59*time.Minute)
+	require.Zero(t, f.forced)
+
+	setPodDeletionDeadlineMargin(t, 0)
+	f.reconcile()
+	require.Equal(t, 1, f.forced)
+	require.Nil(t, f.pod())
+
+	f.reconcile()
+	require.Equal(t, "listener:drifted", f.pod().Spec.Containers[0].Image, "the replacement should take the new spec")
+}
+
 func TestListenerPodIsNotForceDeletedWithoutTaintEviction(t *testing.T) {
 	setPodDeletionDeadlineMargin(t, 0)
 	for name, reason := range map[string]string{
