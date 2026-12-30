@@ -1,10 +1,13 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/actions/scaleset"
@@ -72,6 +75,86 @@ func TestRateLimitWait(t *testing.T) {
 			}
 			assert.GreaterOrEqual(t, wait, tc.minWait)
 			assert.Less(t, wait, tc.minWait+rateLimitMaxJitter)
+		})
+	}
+}
+
+func TestCreateMessageSession(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		session := new(scaleset.MessageSessionClient)
+		start := time.Now()
+		var attempts int
+		got, err := createMessageSession(t.Context(), slog.Default(), func(context.Context) (*scaleset.MessageSessionClient, error) {
+			attempts++
+			if attempts == 1 {
+				return nil, fmt.Errorf("session creation failed: %w", scaleset.ConflictError)
+			}
+			return session, nil
+		})
+		assert.NoError(t, err)
+		assert.Same(t, session, got)
+		assert.Equal(t, 2, attempts)
+		assert.GreaterOrEqual(t, time.Since(start), 30*time.Second)
+		assert.Less(t, time.Since(start), 35*time.Second)
+
+		other := errors.New("session creation failed")
+		attempts = 0
+		_, err = createMessageSession(t.Context(), slog.Default(), func(context.Context) (*scaleset.MessageSessionClient, error) {
+			attempts++
+			if attempts > 1 {
+				t.Fatal("retried a non-conflict error")
+			}
+			return nil, other
+		})
+		assert.ErrorIs(t, err, other)
+		assert.Equal(t, 1, attempts)
+	})
+}
+
+func TestCreateMessageSessionStopsWaitingOnCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		time.AfterFunc(time.Second, cancel)
+
+		start := time.Now()
+		var attempts int
+		_, err := createMessageSession(ctx, slog.Default(), func(context.Context) (*scaleset.MessageSessionClient, error) {
+			attempts++
+			return nil, scaleset.ConflictError
+		})
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.Equal(t, 1, attempts)
+		assert.Equal(t, time.Second, time.Since(start))
+	})
+}
+
+func TestCreateMessageSessionTimesOut(t *testing.T) {
+	for _, inFlight := range []bool{false, true} {
+		name := "persistent conflict"
+		if inFlight {
+			name = "in-flight request"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				_, err := createMessageSession(t.Context(), slog.Default(), func(ctx context.Context) (*scaleset.MessageSessionClient, error) {
+					if time.Since(start) >= 5*time.Minute {
+						t.Fatal("started a request after the retry deadline")
+					}
+					if inFlight {
+						select {
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						case <-time.After(6 * time.Minute):
+							t.Fatal("in-flight request outlasted the retry deadline")
+						}
+					}
+					return nil, scaleset.ConflictError
+				})
+				assert.ErrorIs(t, err, context.DeadlineExceeded)
+				assert.Equal(t, 5*time.Minute, time.Since(start))
+			})
 		})
 	}
 }
