@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"math/rand/v2"
 	"os"
 	"os/signal"
@@ -115,6 +116,26 @@ func sessionClientError(err error) error {
 	return fmt.Errorf("failed to create actions message session client: %w", err)
 }
 
+func createMessageSession(ctx context.Context, logger *slog.Logger, create func(context.Context) (*scaleset.MessageSessionClient, error)) (*scaleset.MessageSessionClient, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+
+	for ctx.Err() == nil {
+		session, err := create(ctx)
+		if !errors.Is(err, scaleset.ConflictError) {
+			return session, err
+		}
+
+		delay := 30*time.Second + rand.N(5*time.Second)
+		logger.Info("Message session already exists; retrying", "delay", delay, "error", err)
+		select {
+		case <-ctx.Done():
+		case <-time.After(delay):
+		}
+	}
+	return nil, ctx.Err()
+}
+
 func run(ctx context.Context, config *config.Config) error {
 	ghConfig, err := actions.ParseGitHubConfigFromURL(config.ConfigureURL)
 	if err != nil {
@@ -152,11 +173,9 @@ func run(ctx context.Context, config *config.Config) error {
 		return fmt.Errorf("failed to create actions client: %w", err)
 	}
 
-	sessionClient, err := scalesetClient.MessageSessionClient(
-		ctx,
-		config.RunnerScaleSetID,
-		hostname,
-	)
+	sessionClient, err := createMessageSession(ctx, logger, func(ctx context.Context) (*scaleset.MessageSessionClient, error) {
+		return scalesetClient.MessageSessionClient(ctx, config.RunnerScaleSetID, hostname)
+	})
 	if err != nil {
 		return sessionClientError(err)
 	}

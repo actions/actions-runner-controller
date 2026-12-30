@@ -232,18 +232,11 @@ func (r *EphemeralRunnerSetReconciler) Reconcile(ctx context.Context, req ctrl.R
 		return ctrl.Result{}, err
 	}
 
-	var ephemeralRunnerList v1alpha1.EphemeralRunnerList
-	if err := r.List(
-		ctx,
-		&ephemeralRunnerList,
-		client.InNamespace(req.Namespace),
-		client.MatchingFields{resourceOwnerKey: req.Name},
-	); err != nil {
+	ephemeralRunnersByState, err := r.listEphemeralRunnersByState(ctx, &ephemeralRunnerSet)
+	if err != nil {
 		log.Error(err, "Unable to list child ephemeral runners")
 		return ctrl.Result{}, err
 	}
-
-	ephemeralRunnersByState := newEphemeralRunnersByStates(&ephemeralRunnerList, ephemeralRunnerSet.Status.AppliedActionableRevision)
 
 	log.Info(
 		"Ephemeral runner counts",
@@ -703,13 +696,13 @@ func (r *EphemeralRunnerSetReconciler) updateStatus(ctx context.Context, ephemer
 // the pods they release are what the jobs waiting behind them need, so there is
 // nothing to be gained by making the hundredth runner of a burst wait for the
 // ninety-nine round trips before it.
-func (r *EphemeralRunnerSetReconciler) deleteTerminatedEphemeralRunners(ctx context.Context, ephemeralRunners []*v1alpha1.EphemeralRunner, log logr.Logger) error {
+func (r *EphemeralRunnerSetReconciler) deleteTerminatedEphemeralRunners(ctx context.Context, ephemeralRunners []cachedEphemeralRunner, log logr.Logger) error {
 	return r.deleteEphemeralRunnersInBatches(ctx, ephemeralRunners, log)
 }
 
 // deleteEphemeralRunnersInBatches deletes the given runners with a bounded
 // number of requests in flight, and reports every failure rather than the first.
-func (r *EphemeralRunnerSetReconciler) deleteEphemeralRunnersInBatches(ctx context.Context, ephemeralRunners []*v1alpha1.EphemeralRunner, log logr.Logger) error {
+func (r *EphemeralRunnerSetReconciler) deleteEphemeralRunnersInBatches(ctx context.Context, ephemeralRunners []cachedEphemeralRunner, log logr.Logger) error {
 	if len(ephemeralRunners) == 0 {
 		return nil
 	}
@@ -719,11 +712,10 @@ func (r *EphemeralRunnerSetReconciler) deleteEphemeralRunnersInBatches(ctx conte
 
 	var mu sync.Mutex
 	var errs []error
-	for i := range ephemeralRunners {
-		ephemeralRunner := ephemeralRunners[i]
+	for _, ephemeralRunner := range ephemeralRunners {
 		g.Go(func() error {
-			log.Info("Deleting terminated ephemeral runner", "name", ephemeralRunner.Name, "phase", ephemeralRunner.Status.Phase)
-			if err := r.Delete(ctx, ephemeralRunner); err != nil && !kerrors.IsNotFound(err) {
+			log.Info("Deleting terminated ephemeral runner", "name", ephemeralRunner.name(), "phase", ephemeralRunner.phase())
+			if err := r.Delete(ctx, ephemeralRunner.forUpdate()); err != nil && !kerrors.IsNotFound(err) {
 				mu.Lock()
 				errs = append(errs, err)
 				mu.Unlock()
@@ -764,13 +756,13 @@ func (r *EphemeralRunnerSetReconciler) cleanUpProxySecret(ctx context.Context, e
 // were left alone, and is when the first of them has waited long enough to be
 // deleted without one. See unrecordedRunnerIDGracePeriod.
 func (r *EphemeralRunnerSetReconciler) cleanUpEphemeralRunners(ctx context.Context, ephemeralRunnerSet *v1alpha1.EphemeralRunnerSet, log logr.Logger) (done bool, requeueAfter time.Duration, err error) {
-	ephemeralRunnerList := new(v1alpha1.EphemeralRunnerList)
-	if err := r.List(ctx, ephemeralRunnerList, client.InNamespace(ephemeralRunnerSet.Namespace), client.MatchingFields{resourceOwnerKey: ephemeralRunnerSet.Name}); err != nil {
+	ephemeralRunnerState, err := r.listEphemeralRunnersByState(ctx, ephemeralRunnerSet)
+	if err != nil {
 		return false, 0, fmt.Errorf("failed to list child ephemeral runners: %w", err)
 	}
 
 	// only if there are no ephemeral runners left, return true
-	if len(ephemeralRunnerList.Items) == 0 {
+	if ephemeralRunnerState.count == 0 {
 		err := r.cleanUpProxySecret(ctx, ephemeralRunnerSet, log)
 		if err != nil {
 			return false, 0, err
@@ -778,8 +770,6 @@ func (r *EphemeralRunnerSetReconciler) cleanUpEphemeralRunners(ctx context.Conte
 		log.Info("All ephemeral runners are deleted")
 		return true, 0, nil
 	}
-
-	ephemeralRunnerState := newEphemeralRunnersByStates(ephemeralRunnerList, ephemeralRunnerSet.Status.AppliedActionableRevision)
 
 	log.Info(
 		"Clean up runner counts",
@@ -805,9 +795,9 @@ func (r *EphemeralRunnerSetReconciler) cleanUpEphemeralRunners(ctx context.Conte
 	getActionsClient := sync.OnceValues(func() (multiclient.Client, error) {
 		return r.GetActionsService(ctx, ephemeralRunnerSet)
 	})
-	deleteRunner := func(ephemeralRunner *v1alpha1.EphemeralRunner) error {
+	deleteRunner := func(ephemeralRunner cachedEphemeralRunner) error {
 		var actionsClient multiclient.Client
-		if ephemeralRunner.Status.RunnerID > 0 {
+		if ephemeralRunner.runnerID() > 0 {
 			var err error
 			actionsClient, err = getActionsClient()
 			if err != nil {
@@ -819,12 +809,12 @@ func (r *EphemeralRunnerSetReconciler) cleanUpEphemeralRunners(ctx context.Conte
 	}
 
 	now := time.Now()
-	waitForRunnerID := func(ephemeralRunner *v1alpha1.EphemeralRunner) bool {
+	waitForRunnerID := func(ephemeralRunner cachedEphemeralRunner) bool {
 		wait := unrecordedRunnerIDWait(ephemeralRunner, now)
 		if wait <= 0 {
 			return false
 		}
-		log.Info("Skipping ephemeral runner since its runner ID is not recorded yet", "name", ephemeralRunner.Name, "retryAfter", wait)
+		log.Info("Skipping ephemeral runner since its runner ID is not recorded yet", "name", ephemeralRunner.name(), "retryAfter", wait)
 		if requeueAfter == 0 || wait < requeueAfter {
 			requeueAfter = wait
 		}
@@ -834,12 +824,12 @@ func (r *EphemeralRunnerSetReconciler) cleanUpEphemeralRunners(ctx context.Conte
 	var errs []error
 	log.Info("Cleanup pending or running ephemeral runners")
 	for _, ephemeralRunner := range ephemeralRunnerState.pending {
-		if ephemeralRunner.HasJob() {
+		if ephemeralRunner.hasJob() {
 			log.Info(
 				"Skipping ephemeral runner since it is running a job",
-				"name", ephemeralRunner.Name,
-				"workflowRunId", ephemeralRunner.Status.WorkflowRunID,
-				"jobId", ephemeralRunner.Status.JobID,
+				"name", ephemeralRunner.name(),
+				"workflowRunId", ephemeralRunner.workflowRunID(),
+				"jobId", ephemeralRunner.jobID(),
 			)
 			continue
 		}
@@ -847,7 +837,7 @@ func (r *EphemeralRunnerSetReconciler) cleanUpEphemeralRunners(ctx context.Conte
 			continue
 		}
 
-		log.Info("Cleaning up the ephemeral runner", "name", ephemeralRunner.Name)
+		log.Info("Cleaning up the ephemeral runner", "name", ephemeralRunner.name())
 		if err := deleteRunner(ephemeralRunner); err != nil {
 			errs = append(errs, err)
 			var rateLimit *scaleset.RateLimitError
@@ -861,17 +851,17 @@ func (r *EphemeralRunnerSetReconciler) cleanUpEphemeralRunners(ctx context.Conte
 		if waitForRunnerID(ephemeralRunner) {
 			continue
 		}
-		if ephemeralRunner.Status.RunnerID > 0 && ephemeralRunner.HasJob() {
+		if ephemeralRunner.runnerID() > 0 && ephemeralRunner.hasJob() {
 			log.Info(
 				"Skipping ephemeral runner since it is running a job",
-				"name", ephemeralRunner.Name,
-				"workflowRunId", ephemeralRunner.Status.WorkflowRunID,
-				"jobId", ephemeralRunner.Status.JobID,
+				"name", ephemeralRunner.name(),
+				"workflowRunId", ephemeralRunner.workflowRunID(),
+				"jobId", ephemeralRunner.jobID(),
 			)
 			continue
 		}
 
-		log.Info("Cleaning up the ephemeral runner", "name", ephemeralRunner.Name)
+		log.Info("Cleaning up the ephemeral runner", "name", ephemeralRunner.name())
 		if err := deleteRunner(ephemeralRunner); err != nil {
 			errs = append(errs, err)
 			var rateLimit *scaleset.RateLimitError
@@ -892,11 +882,11 @@ func (r *EphemeralRunnerSetReconciler) cleanUpEphemeralRunners(ctx context.Conte
 
 // unrecordedRunnerIDWait reports how much longer cleanup leaves a runner alone
 // for it to record its runner ID, or 0 if it does not.
-func unrecordedRunnerIDWait(ephemeralRunner *v1alpha1.EphemeralRunner, now time.Time) time.Duration {
-	if ephemeralRunner.Status.RunnerID != 0 {
+func unrecordedRunnerIDWait(ephemeralRunner cachedEphemeralRunner, now time.Time) time.Duration {
+	if ephemeralRunner.runnerID() != 0 {
 		return 0
 	}
-	return max(ephemeralRunner.CreationTimestamp.Add(unrecordedRunnerIDGracePeriod).Sub(now), 0)
+	return max(ephemeralRunner.creationTimestamp().Add(unrecordedRunnerIDGracePeriod).Sub(now), 0)
 }
 
 func (r *EphemeralRunnerSetReconciler) cleanUpEphemeralRunnerSetProxySecret(ctx context.Context, ephemeralRunnerSet *v1alpha1.EphemeralRunnerSet, log logr.Logger) (done bool, err error) {
@@ -1089,7 +1079,7 @@ func (r *EphemeralRunnerSetReconciler) createProxySecret(ctx context.Context, ep
 // if there are not enough ephemeral runners that can be removed at this time.
 // When this happens, the next reconcile loop will try to delete the remaining ephemeral runners
 // after we get notified by any of the `v1alpha1.EphemeralRunner.Status` updates.
-func (r *EphemeralRunnerSetReconciler) deleteIdleEphemeralRunners(ctx context.Context, ephemeralRunnerSet *v1alpha1.EphemeralRunnerSet, pendingEphemeralRunners, runningEphemeralRunners []*v1alpha1.EphemeralRunner, count int, log logr.Logger) (requeueAfter time.Duration, err error) {
+func (r *EphemeralRunnerSetReconciler) deleteIdleEphemeralRunners(ctx context.Context, ephemeralRunnerSet *v1alpha1.EphemeralRunnerSet, pendingEphemeralRunners, runningEphemeralRunners []cachedEphemeralRunner, count int, log logr.Logger) (requeueAfter time.Duration, err error) {
 	if count <= 0 {
 		return 0, nil
 	}
@@ -1107,26 +1097,26 @@ func (r *EphemeralRunnerSetReconciler) deleteIdleEphemeralRunners(ctx context.Co
 	now := time.Now()
 	for runners.next() {
 		ephemeralRunner := runners.object()
-		isDone := ephemeralRunner.IsDone()
+		isDone := ephemeralRunner.isDone()
 		if wait := unrecordedRunnerIDWait(ephemeralRunner, now); !isDone && wait > 0 {
-			log.Info("Skipping ephemeral runner since its runner ID is not recorded yet", "name", ephemeralRunner.Name, "retryAfter", wait)
+			log.Info("Skipping ephemeral runner since its runner ID is not recorded yet", "name", ephemeralRunner.name(), "retryAfter", wait)
 			if requeueAfter == 0 || wait < requeueAfter {
 				requeueAfter = wait
 			}
 			continue
 		}
 
-		if !isDone && ephemeralRunner.HasJob() {
+		if !isDone && ephemeralRunner.hasJob() {
 			log.Info(
 				"Skipping ephemeral runner since it is running a job",
-				"name", ephemeralRunner.Name,
-				"workflowRunId", ephemeralRunner.Status.WorkflowRunID,
-				"jobId", ephemeralRunner.Status.JobID,
+				"name", ephemeralRunner.name(),
+				"workflowRunId", ephemeralRunner.workflowRunID(),
+				"jobId", ephemeralRunner.jobID(),
 			)
 			continue
 		}
 
-		log.Info("Removing the idle ephemeral runner", "name", ephemeralRunner.Name)
+		log.Info("Removing the idle ephemeral runner", "name", ephemeralRunner.name())
 		ok, err := r.deleteEphemeralRunnerWithActionsClient(ctx, ephemeralRunner, actionsClient, log)
 		if err != nil {
 			errs = append(errs, err)
@@ -1148,7 +1138,9 @@ func (r *EphemeralRunnerSetReconciler) deleteIdleEphemeralRunners(ctx context.Co
 	return requeueAfter, multierr.Combine(errs...)
 }
 
-func (r *EphemeralRunnerSetReconciler) deleteEphemeralRunnerWithActionsClient(ctx context.Context, ephemeralRunner *v1alpha1.EphemeralRunner, actionsClient multiclient.Client, log logr.Logger) (bool, error) {
+func (r *EphemeralRunnerSetReconciler) deleteEphemeralRunnerWithActionsClient(ctx context.Context, cached cachedEphemeralRunner, actionsClient multiclient.Client, log logr.Logger) (bool, error) {
+	ephemeralRunner := cached.forUpdate()
+
 	if ephemeralRunner.Status.RunnerID < 0 {
 		return false, fmt.Errorf("invalid runner ID in status: %d", ephemeralRunner.Status.RunnerID)
 	}
@@ -1241,17 +1233,17 @@ func (r *EphemeralRunnerSetReconciler) SetupWithManager(mgr ctrl.Manager, opts .
 }
 
 type ephemeralRunnerStepper struct {
-	items []*v1alpha1.EphemeralRunner
+	items []cachedEphemeralRunner
 	index int
 }
 
-func newEphemeralRunnerStepper(primary []*v1alpha1.EphemeralRunner, othersOrdered ...[]*v1alpha1.EphemeralRunner) *ephemeralRunnerStepper {
+func newEphemeralRunnerStepper(primary []cachedEphemeralRunner, othersOrdered ...[]cachedEphemeralRunner) *ephemeralRunnerStepper {
 	sort.Slice(primary, func(i, j int) bool {
-		return primary[i].GetCreationTimestamp().Time.Before(primary[j].GetCreationTimestamp().Time)
+		return primary[i].creationTimestamp().Before(primary[j].creationTimestamp())
 	})
 	for _, bucket := range othersOrdered {
 		sort.Slice(bucket, func(i, j int) bool {
-			return bucket[i].GetCreationTimestamp().Time.Before(bucket[j].GetCreationTimestamp().Time)
+			return bucket[i].creationTimestamp().Before(bucket[j].creationTimestamp())
 		})
 	}
 
@@ -1273,11 +1265,9 @@ func (s *ephemeralRunnerStepper) next() bool {
 	return false
 }
 
-func (s *ephemeralRunnerStepper) object() *v1alpha1.EphemeralRunner {
-	if s.index >= 0 && s.index < len(s.items) {
-		return s.items[s.index]
-	}
-	return nil
+// object returns the current runner. Call it only after next returned true.
+func (s *ephemeralRunnerStepper) object() cachedEphemeralRunner {
+	return s.items[s.index]
 }
 
 func (s *ephemeralRunnerStepper) len() int {
@@ -1285,21 +1275,23 @@ func (s *ephemeralRunnerStepper) len() int {
 }
 
 type ephemeralRunnersByState struct {
-	pending  []*v1alpha1.EphemeralRunner
-	running  []*v1alpha1.EphemeralRunner
-	finished []*v1alpha1.EphemeralRunner
-	failed   []*v1alpha1.EphemeralRunner
-	deleting []*v1alpha1.EphemeralRunner
+	pending  []cachedEphemeralRunner
+	running  []cachedEphemeralRunner
+	finished []cachedEphemeralRunner
+	failed   []cachedEphemeralRunner
+	deleting []cachedEphemeralRunner
 	// outdated holds runners that reported Outdated against the runner spec that
 	// is currently applied. They are evidence that the current spec is still
 	// rejected by the service, so they drive the set into the Outdated phase.
-	outdated []*v1alpha1.EphemeralRunner
+	outdated []cachedEphemeralRunner
 	// staleOutdated holds runners that reported Outdated against a runner spec
 	// that has since been replaced. They say nothing about the current spec, so
 	// they must not drive the set into the Outdated phase; they are deleted and
 	// replaced by runners built from the current spec instead.
-	staleOutdated []*v1alpha1.EphemeralRunner
+	staleOutdated []cachedEphemeralRunner
 
+	// count is the number of runners grouped, in any state.
+	count         int
 	latestPatchID int
 }
 
@@ -1310,8 +1302,12 @@ type ephemeralRunnersByState struct {
 // applied is classified as stale rather than outdated, so that updating the
 // runner spec clears the Outdated phase immediately instead of waiting for the
 // pre-update runners to disappear.
+//
+// The result wraps the listed objects in cachedEphemeralRunner, because the
+// list may share memory with the informer cache.
 func newEphemeralRunnersByStates(ephemeralRunnerList *v1alpha1.EphemeralRunnerList, appliedActionableRevision int64) *ephemeralRunnersByState {
 	var ephemeralRunnerState ephemeralRunnersByState
+	ephemeralRunnerState.count = len(ephemeralRunnerList.Items)
 
 	for i := range ephemeralRunnerList.Items {
 		r := &ephemeralRunnerList.Items[i]
@@ -1319,30 +1315,31 @@ func newEphemeralRunnersByStates(ephemeralRunnerList *v1alpha1.EphemeralRunnerLi
 		if err == nil && patchID > ephemeralRunnerState.latestPatchID {
 			ephemeralRunnerState.latestPatchID = patchID
 		}
+		cached := cachedEphemeralRunner{shared: r}
 		if !r.DeletionTimestamp.IsZero() {
-			ephemeralRunnerState.deleting = append(ephemeralRunnerState.deleting, r)
+			ephemeralRunnerState.deleting = append(ephemeralRunnerState.deleting, cached)
 			continue
 		}
 
 		switch r.Status.Phase {
 		case v1alpha1.EphemeralRunnerPhaseRunning:
-			ephemeralRunnerState.running = append(ephemeralRunnerState.running, r)
+			ephemeralRunnerState.running = append(ephemeralRunnerState.running, cached)
 		case v1alpha1.EphemeralRunnerPhaseSucceeded:
-			ephemeralRunnerState.finished = append(ephemeralRunnerState.finished, r)
+			ephemeralRunnerState.finished = append(ephemeralRunnerState.finished, cached)
 		case v1alpha1.EphemeralRunnerPhaseFailed:
-			ephemeralRunnerState.failed = append(ephemeralRunnerState.failed, r)
+			ephemeralRunnerState.failed = append(ephemeralRunnerState.failed, cached)
 		case v1alpha1.EphemeralRunnerPhaseOutdated:
 			if ephemeralRunnerActionableRevision(r) < appliedActionableRevision {
-				ephemeralRunnerState.staleOutdated = append(ephemeralRunnerState.staleOutdated, r)
+				ephemeralRunnerState.staleOutdated = append(ephemeralRunnerState.staleOutdated, cached)
 			} else {
-				ephemeralRunnerState.outdated = append(ephemeralRunnerState.outdated, r)
+				ephemeralRunnerState.outdated = append(ephemeralRunnerState.outdated, cached)
 			}
 		default:
 			// Pending or no phase should be considered as pending.
 			//
 			// If field is not set, that means that the EphemeralRunner
 			// did not yet have chance to update the Status.Phase field.
-			ephemeralRunnerState.pending = append(ephemeralRunnerState.pending, r)
+			ephemeralRunnerState.pending = append(ephemeralRunnerState.pending, cached)
 		}
 	}
 	return &ephemeralRunnerState
@@ -1360,8 +1357,8 @@ func ephemeralRunnerActionableRevision(ephemeralRunner *v1alpha1.EphemeralRunner
 	return revision
 }
 
-func (s *ephemeralRunnersByState) terminated() []*v1alpha1.EphemeralRunner {
-	terminated := make([]*v1alpha1.EphemeralRunner, 0, len(s.finished)+len(s.failed)+len(s.outdated)+len(s.staleOutdated))
+func (s *ephemeralRunnersByState) terminated() []cachedEphemeralRunner {
+	terminated := make([]cachedEphemeralRunner, 0, len(s.finished)+len(s.failed)+len(s.outdated)+len(s.staleOutdated))
 	terminated = append(terminated, s.finished...)
 	terminated = append(terminated, s.failed...)
 	terminated = append(terminated, s.outdated...)

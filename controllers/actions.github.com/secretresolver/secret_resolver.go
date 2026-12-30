@@ -106,6 +106,7 @@ func (sr *SecretResolver) GetActionsService(ctx context.Context, obj object.Acti
 	}
 
 	var proxyFunc func(req *http.Request) (*url.URL, error)
+	var proxyKey string
 	if proxy := obj.GitHubProxy(); proxy != nil {
 		config := &httpproxy.Config{
 			NoProxy: strings.Join(proxy.NoProxy, ","),
@@ -146,6 +147,7 @@ func (sr *SecretResolver) GetActionsService(ctx context.Context, obj object.Acti
 		proxyFunc = func(req *http.Request) (*url.URL, error) {
 			return config.ProxyFunc()(req.URL)
 		}
+		proxyKey = fmt.Sprintf("%+v", *config)
 	}
 
 	var rootCAs *x509.CertPool
@@ -181,6 +183,7 @@ func (sr *SecretResolver) GetActionsService(ctx context.Context, obj object.Acti
 			Namespace:       obj.GetNamespace(),
 			RootCAs:         rootCAs,
 			ProxyFunc:       proxyFunc,
+			ProxyKey:        proxyKey,
 		},
 	)
 }
