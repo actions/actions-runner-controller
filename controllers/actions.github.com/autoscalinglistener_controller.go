@@ -538,7 +538,6 @@ func (r *AutoscalingListenerReconciler) Reconcile(ctx context.Context, req ctrl.
 		// A pod that is already being deleted cannot be deleted again to recreate
 		// it or replace a dead listener, it has to finish terminating first.
 		if !listenerPod.DeletionTimestamp.IsZero() {
-			_ = r.publishRunningListener(&autoscalingListener, false) // If error is returned, we never published metrics so it is safe to ignore
 			requeueAfter, err := r.releaseListenerPodOfLostNode(ctx, &listenerPod, log)
 			return ctrl.Result{RequeueAfter: requeueAfter}, err
 		}
