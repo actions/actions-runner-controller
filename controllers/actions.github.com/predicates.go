@@ -155,7 +155,9 @@ func ephemeralRunnerOwnedPodPredicate() predicate.Predicate {
 // reason and message, to detect eviction, and the container statuses, to find
 // the listener container and branch on whether it is running or terminated. The
 // rest of the pod status is never read: assigned IPs, the node the pod landed
-// on, start time, the conditions and the init container statuses.
+// on, start time, the init container statuses and the conditions, except for the
+// taint eviction marker, which it reads to find a pod stuck on a lost node. That
+// marker can arrive after the pod is already being deleted.
 func autoscalingListenerOwnedPodPredicate() predicate.Predicate {
 	return predicate.Funcs{
 		UpdateFunc: func(e event.UpdateEvent) bool {
@@ -173,7 +175,8 @@ func autoscalingListenerOwnedPodPredicate() predicate.Predicate {
 			oldStatus, newStatus := &oldPod.Status, &newPod.Status
 			if oldStatus.Phase != newStatus.Phase ||
 				oldStatus.Reason != newStatus.Reason ||
-				oldStatus.Message != newStatus.Message {
+				oldStatus.Message != newStatus.Message ||
+				deletedByTaintManager(oldPod) != deletedByTaintManager(newPod) {
 				return true
 			}
 

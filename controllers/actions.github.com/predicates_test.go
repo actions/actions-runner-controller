@@ -366,6 +366,9 @@ func TestAutoscalingListenerOwnedPodPredicate(t *testing.T) {
 		"listener container terminated": func(p *corev1.Pod) {
 			p.Status.ContainerStatuses[0].State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1}}
 		},
+		"taint eviction marker": func(p *corev1.Pod) {
+			p.Status.Conditions = []corev1.PodCondition{{Type: corev1.DisruptionTarget, Status: corev1.ConditionTrue, Reason: podReasonDeletionByTaintManager}}
+		},
 	} {
 		t.Run("reconciles on "+name, func(t *testing.T) {
 			old, updated := base(), base()

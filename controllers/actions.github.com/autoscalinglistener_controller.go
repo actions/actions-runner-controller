@@ -720,7 +720,8 @@ func listenerTokenIsPodBound(pod *corev1.Pod) bool {
 			}
 		}
 	}
-	if mount == nil {
+	// The kubelet expands a SubPathExpr only once the pod runs on its node.
+	if mount == nil || mount.SubPathExpr != "" {
 		return false
 	}
 
@@ -729,10 +730,47 @@ func listenerTokenIsPodBound(pod *corev1.Pod) bool {
 		if volume.Name != mount.Name || volume.Projected == nil {
 			continue
 		}
-		for _, source := range volume.Projected.Sources {
-			if source.ServiceAccountToken != nil && source.ServiceAccountToken.Path == tokenFile {
+		// A later source writing the same file replaces an earlier one.
+		var bound bool
+		for i := range volume.Projected.Sources {
+			source := &volume.Projected.Sources[i]
+			if source.ServiceAccountToken != nil {
+				bound = bound || source.ServiceAccountToken.Path == tokenFile
+			} else if mayProjectFile(source, tokenFile) {
+				bound = false
+			}
+		}
+		return bound
+	}
+	return false
+}
+
+// mayProjectFile reports whether a projected volume source other than a service
+// account token may write file. It fails closed for a source whose files the
+// pod spec does not list.
+func mayProjectFile(source *corev1.VolumeProjection, file string) bool {
+	var items []corev1.KeyToPath
+	switch {
+	case source.Secret != nil:
+		items = source.Secret.Items
+	case source.ConfigMap != nil:
+		items = source.ConfigMap.Items
+	case source.DownwardAPI != nil:
+		for _, item := range source.DownwardAPI.Items {
+			if path.Clean(item.Path) == file {
 				return true
 			}
+		}
+		return false
+	default:
+		return true
+	}
+	if len(items) == 0 {
+		return true
+	}
+	for _, item := range items {
+		if path.Clean(item.Path) == file {
+			return true
 		}
 	}
 	return false

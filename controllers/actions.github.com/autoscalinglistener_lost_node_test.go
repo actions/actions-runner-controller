@@ -109,6 +109,13 @@ func newLostNodeListenerFixture(t *testing.T) *lostNodeListenerFixture {
 		Name: "kube-api-access",
 		VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{
 			{ServiceAccountToken: &corev1.ServiceAccountTokenProjection{Path: "token"}},
+			{ConfigMap: &corev1.ConfigMapProjection{
+				LocalObjectReference: corev1.LocalObjectReference{Name: "kube-root-ca.crt"},
+				Items:                []corev1.KeyToPath{{Key: "ca.crt", Path: "ca.crt"}},
+			}},
+			{DownwardAPI: &corev1.DownwardAPIProjection{Items: []corev1.DownwardAPIVolumeFile{
+				{Path: "namespace", FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"}},
+			}}},
 		}}},
 	})
 	pod.Spec.Containers[0].VolumeMounts = append(pod.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{
@@ -237,6 +244,15 @@ func TestListenerPodWithoutPodBoundTokenIsNotForceDeleted(t *testing.T) {
 			pod.Spec.Containers[0].VolumeMounts = append(pod.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{
 				Name: "long-lived-token", MountPath: serviceAccountTokenPath, SubPath: "token",
 			})
+		},
+		"secret projected over the token": func(pod *corev1.Pod) {
+			projected := pod.Spec.Volumes[len(pod.Spec.Volumes)-1].Projected
+			projected.Sources = append(projected.Sources, corev1.VolumeProjection{Secret: &corev1.SecretProjection{
+				LocalObjectReference: corev1.LocalObjectReference{Name: "long-lived-token"},
+			}})
+		},
+		"subPathExpr": func(pod *corev1.Pod) {
+			pod.Spec.Containers[0].VolumeMounts[len(pod.Spec.Containers[0].VolumeMounts)-1].SubPathExpr = "$(TOKEN_FILE)"
 		},
 		"no token mounted": func(pod *corev1.Pod) {
 			pod.Spec.Containers[0].VolumeMounts = pod.Spec.Containers[0].VolumeMounts[:len(pod.Spec.Containers[0].VolumeMounts)-1]
