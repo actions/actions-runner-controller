@@ -507,3 +507,37 @@ func setListenerAnnotation(pod *corev1.Pod, key, value string) {
 	}
 	pod.Annotations[key] = value
 }
+
+func TestListenerMetadataChanged(t *testing.T) {
+	desired := map[string]string{"app": "arc", "empty": ""}
+
+	tests := map[string]struct {
+		current, desired map[string]string
+		want             bool
+	}{
+		"identical":                 {current: map[string]string{"app": "arc", "empty": ""}, desired: desired},
+		"foreign key":               {current: map[string]string{"app": "arc", "empty": "", "foreign": "x"}, desired: desired},
+		"foreign key, none desired": {current: map[string]string{"foreign": "x"}},
+		"nil and empty":             {current: map[string]string{}},
+		"value differs":             {current: map[string]string{"app": "other", "empty": ""}, desired: desired, want: true},
+		"key missing":               {current: map[string]string{"empty": ""}, desired: desired, want: true},
+		"empty-valued key missing":  {current: map[string]string{"app": "arc", "foreign": "x"}, desired: desired, want: true},
+		"nothing live":              {desired: desired, want: true},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			labels := listenerMetadataChanged(
+				&v1alpha1.AutoscalingListener{ObjectMeta: metav1.ObjectMeta{Labels: tt.current}},
+				&v1alpha1.AutoscalingListener{ObjectMeta: metav1.ObjectMeta{Labels: tt.desired}},
+			)
+			assert.Equal(t, tt.want, labels, "labels")
+
+			annotations := listenerMetadataChanged(
+				&v1alpha1.AutoscalingListener{ObjectMeta: metav1.ObjectMeta{Annotations: tt.current}},
+				&v1alpha1.AutoscalingListener{ObjectMeta: metav1.ObjectMeta{Annotations: tt.desired}},
+			)
+			assert.Equal(t, tt.want, annotations, "annotations")
+		})
+	}
+}

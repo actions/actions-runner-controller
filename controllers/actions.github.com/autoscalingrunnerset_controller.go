@@ -383,8 +383,7 @@ func (r *AutoscalingRunnerSetReconciler) Reconcile(ctx context.Context, req ctrl
 		// instead re-creates the listener with the phase unset, which means
 		// running, so it comes back correct in one step.
 		if listenerSpecChanged(&listener, desired) ||
-			!maps.Equal(listener.Labels, desired.Labels) ||
-			!maps.Equal(listener.Annotations, desired.Annotations) {
+			listenerMetadataChanged(&listener, desired) {
 			// The listener is about to be torn down and rebuilt, which is what
 			// the pending phase means. Report it here rather than relying on the
 			// generation check above: the desired listener is derived from the
@@ -519,6 +518,27 @@ func listenerSpecChanged(current, desired *v1alpha1.AutoscalingListener) bool {
 	desiredSpec.Phase = ""
 
 	return !apiequality.Semantic.DeepEqual(currentSpec, desiredSpec)
+}
+
+// listenerMetadataChanged reports whether a desired label or annotation is
+// missing from the live listener or has a different value on it.
+//
+// Keys only the live listener has are ignored. An admission webhook that added
+// one adds it to the replacement too, so treating it as drift would delete and
+// re-create the listener forever. A key dropped from the desired metadata looks
+// the same, so it stays until the listener is next replaced.
+func listenerMetadataChanged(current, desired *v1alpha1.AutoscalingListener) bool {
+	return !containsAll(current.Labels, desired.Labels) ||
+		!containsAll(current.Annotations, desired.Annotations)
+}
+
+func containsAll(current, desired map[string]string) bool {
+	for k, v := range desired {
+		if got, ok := current[k]; !ok || got != v {
+			return false
+		}
+	}
+	return true
 }
 
 // stopListener switches the listener off without deleting it.
