@@ -108,7 +108,12 @@ func (r *HorizontalRunnerAutoscalerReconciler) suggestReplicasByQueuedAndInProgr
 			return nil, errors.New("validating autoscaling metrics: spec.autoscaling.metrics[].repositoryNames is required and must have one more more entries for organizational runner deployment")
 		}
 
+		seen := make(map[string]struct{}, len(metrics.RepositoryNames))
 		for _, repoName := range metrics.RepositoryNames {
+			if _, ok := seen[repoName]; ok {
+				continue
+			}
+			seen[repoName] = struct{}{}
 			repos = append(repos, []string{orgName, repoName})
 		}
 	} else {
