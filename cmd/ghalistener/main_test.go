@@ -128,3 +128,33 @@ func TestCreateMessageSessionStopsWaitingOnCancellation(t *testing.T) {
 		assert.Equal(t, time.Second, time.Since(start))
 	})
 }
+
+func TestCreateMessageSessionTimesOut(t *testing.T) {
+	for _, inFlight := range []bool{false, true} {
+		name := "persistent conflict"
+		if inFlight {
+			name = "in-flight request"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				_, err := createMessageSession(t.Context(), slog.Default(), func(ctx context.Context) (*scaleset.MessageSessionClient, error) {
+					if time.Since(start) >= 5*time.Minute {
+						t.Fatal("started a request after the retry deadline")
+					}
+					if inFlight {
+						select {
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						case <-time.After(6 * time.Minute):
+							t.Fatal("in-flight request outlasted the retry deadline")
+						}
+					}
+					return nil, scaleset.ConflictError
+				})
+				assert.ErrorIs(t, err, context.DeadlineExceeded)
+				assert.Equal(t, 5*time.Minute, time.Since(start))
+			})
+		})
+	}
+}

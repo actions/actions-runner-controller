@@ -86,6 +86,9 @@ func rateLimitWait(err error) (time.Duration, bool) {
 }
 
 func createMessageSession(ctx context.Context, logger *slog.Logger, create func(context.Context) (*scaleset.MessageSessionClient, error)) (*scaleset.MessageSessionClient, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+
 	for ctx.Err() == nil {
 		session, err := create(ctx)
 		if !errors.Is(err, scaleset.ConflictError) {
