@@ -352,8 +352,32 @@ func (r *AutoscalingRunnerSetReconciler) Reconcile(ctx context.Context, req ctrl
 			return ctrl.Result{}, err
 		}
 		if gone {
+			// There is no listener until the re-registration succeeds, and losing
+			// one does not bump metadata.generation. Report it here, or the scale
+			// set would keep claiming to be running while registration fails.
+			if err := r.updateStatus(
+				ctx,
+				&autoscalingRunnerSet,
+				v1alpha1.AutoscalingRunnerSetPhasePending,
+				autoscalingRunnerSet.Status.ObservedGeneration,
+				log,
+			); err != nil {
+				log.Error(err, "Failed to update autoscaling runner set status before registering the runner scale set again")
+				return ctrl.Result{}, err
+			}
+
+			recordedID := autoscalingRunnerSet.Annotations[runnerScaleSetIDAnnotationKey]
 			log.Info("Recorded runner scale set no longer exists on the Actions service. Registering it again before creating the listener")
-			return r.createRunnerScaleSet(ctx, &autoscalingRunnerSet, log)
+			result, err := r.createRunnerScaleSet(ctx, &autoscalingRunnerSet, log)
+			if err != nil || autoscalingRunnerSet.Annotations[runnerScaleSetIDAnnotationKey] != recordedID {
+				return result, err
+			}
+
+			// The lookup by name found the scale set under the ID that was just
+			// reported missing. The annotation patch changed nothing, so no event
+			// would bring the reconciler back, and checking again would get the
+			// same answers. Build the listener with the ID the service resolved.
+			log.Info("Re-registration resolved the recorded runner scale set ID, creating the listener with it")
 		}
 
 		log.Info("AutoscalingListener does not exist, creating autoscaling listener")
@@ -383,8 +407,7 @@ func (r *AutoscalingRunnerSetReconciler) Reconcile(ctx context.Context, req ctrl
 		// instead re-creates the listener with the phase unset, which means
 		// running, so it comes back correct in one step.
 		if listenerSpecChanged(&listener, desired) ||
-			!maps.Equal(listener.Labels, desired.Labels) ||
-			!maps.Equal(listener.Annotations, desired.Annotations) {
+			listenerMetadataChanged(&listener, desired) {
 			// The listener is about to be torn down and rebuilt, which is what
 			// the pending phase means. Report it here rather than relying on the
 			// generation check above: the desired listener is derived from the
@@ -519,6 +542,27 @@ func listenerSpecChanged(current, desired *v1alpha1.AutoscalingListener) bool {
 	desiredSpec.Phase = ""
 
 	return !apiequality.Semantic.DeepEqual(currentSpec, desiredSpec)
+}
+
+// listenerMetadataChanged reports whether a desired label or annotation is
+// missing from the live listener or has a different value on it.
+//
+// Keys only the live listener has are ignored. An admission webhook that added
+// one adds it to the replacement too, so treating it as drift would delete and
+// re-create the listener forever. A key dropped from the desired metadata looks
+// the same, so it stays until the listener is next replaced.
+func listenerMetadataChanged(current, desired *v1alpha1.AutoscalingListener) bool {
+	return !containsAll(current.Labels, desired.Labels) ||
+		!containsAll(current.Annotations, desired.Annotations)
+}
+
+func containsAll(current, desired map[string]string) bool {
+	for k, v := range desired {
+		if got, ok := current[k]; !ok || got != v {
+			return false
+		}
+	}
+	return true
 }
 
 // stopListener switches the listener off without deleting it.
