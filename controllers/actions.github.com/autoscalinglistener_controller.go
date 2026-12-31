@@ -655,9 +655,9 @@ const podReasonDeletionByTaintManager = "DeletionByTaintManager"
 // deadline it reports how long to wait, as no more events come from a lost node.
 // A pod deleted for any other reason is left to its kubelet.
 //
-// A listener on a partitioned node may still hold the scale set's message
-// session. The Actions service rejects the replacement's session until that one
-// is closed, so only one of them scales at a time.
+// A listener left running on a partitioned node may keep polling alongside its
+// replacement. Both scale to the assigned job count from the statistics the
+// Actions service reports, so their runner counts agree.
 func (r *AutoscalingListenerReconciler) releaseListenerPodOfLostNode(ctx context.Context, pod *corev1.Pod, log logr.Logger) (time.Duration, error) {
 	if !deletedByTaintManager(pod) {
 		return 0, nil
