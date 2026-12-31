@@ -21,8 +21,6 @@ import (
 	"context"
 	"fmt"
 	"maps"
-	"path"
-	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -658,15 +656,10 @@ const podReasonDeletionByTaintManager = "DeletionByTaintManager"
 // A pod deleted for any other reason is left to its kubelet.
 //
 // A listener on a partitioned node may still hold the scale set's message
-// session. Deleting its pod revokes its API token, so its next scale fails and
-// it exits, closing the session. That only holds for a pod-bound token, so a
-// pod whose template mounts another token is left alone too.
+// session. The Actions service rejects the replacement's session until that one
+// is closed, so only one of them scales at a time.
 func (r *AutoscalingListenerReconciler) releaseListenerPodOfLostNode(ctx context.Context, pod *corev1.Pod, log logr.Logger) (time.Duration, error) {
 	if !deletedByTaintManager(pod) {
-		return 0, nil
-	}
-	if !listenerTokenIsPodBound(pod) {
-		log.Info("Listener pod deleted by taint eviction does not use a pod-bound service account token, leaving it to its kubelet", "nodeName", pod.Spec.NodeName)
 		return 0, nil
 	}
 	untilDeadline, terminating := untilPodDeletionDeadline(pod, listenerContainerStatus(pod))
@@ -689,88 +682,6 @@ func deletedByTaintManager(pod *corev1.Pod) bool {
 	for _, condition := range pod.Status.Conditions {
 		if condition.Type == corev1.DisruptionTarget {
 			return condition.Status == corev1.ConditionTrue && condition.Reason == podReasonDeletionByTaintManager
-		}
-	}
-	return false
-}
-
-// serviceAccountTokenPath is where rest.InClusterConfig, which the listener
-// uses, reads its API token.
-const serviceAccountTokenPath = "/var/run/secrets/kubernetes.io/serviceaccount/token"
-
-// listenerTokenIsPodBound reports whether the listener container reads its API
-// token from a projected service account token. The kubelet requests those
-// bound to the pod, and the API server rejects them once the pod is gone. The
-// template can mount something else over the path, such as a long-lived token
-// Secret, which deleting the pod does not revoke.
-func listenerTokenIsPodBound(pod *corev1.Pod) bool {
-	var mount *corev1.VolumeMount
-	for i := range pod.Spec.Containers {
-		if pod.Spec.Containers[i].Name != autoscalingListenerContainerName {
-			continue
-		}
-		for j := range pod.Spec.Containers[i].VolumeMounts {
-			m := &pod.Spec.Containers[i].VolumeMounts[j]
-			dir := path.Clean(m.MountPath)
-			if dir != serviceAccountTokenPath && !strings.HasPrefix(serviceAccountTokenPath, dir+"/") {
-				continue
-			}
-			if mount == nil || len(dir) > len(path.Clean(mount.MountPath)) {
-				mount = m
-			}
-		}
-	}
-	// The kubelet expands a SubPathExpr only once the pod runs on its node.
-	if mount == nil || mount.SubPathExpr != "" {
-		return false
-	}
-
-	tokenFile := strings.TrimPrefix(path.Join(mount.SubPath, strings.TrimPrefix(serviceAccountTokenPath, path.Clean(mount.MountPath))), "/")
-	for _, volume := range pod.Spec.Volumes {
-		if volume.Name != mount.Name || volume.Projected == nil {
-			continue
-		}
-		// A later source writing the same file replaces an earlier one.
-		var bound bool
-		for i := range volume.Projected.Sources {
-			source := &volume.Projected.Sources[i]
-			if source.ServiceAccountToken != nil {
-				bound = bound || source.ServiceAccountToken.Path == tokenFile
-			} else if mayProjectFile(source, tokenFile) {
-				bound = false
-			}
-		}
-		return bound
-	}
-	return false
-}
-
-// mayProjectFile reports whether a projected volume source other than a service
-// account token may write file. It fails closed for a source whose files the
-// pod spec does not list.
-func mayProjectFile(source *corev1.VolumeProjection, file string) bool {
-	var items []corev1.KeyToPath
-	switch {
-	case source.Secret != nil:
-		items = source.Secret.Items
-	case source.ConfigMap != nil:
-		items = source.ConfigMap.Items
-	case source.DownwardAPI != nil:
-		for _, item := range source.DownwardAPI.Items {
-			if path.Clean(item.Path) == file {
-				return true
-			}
-		}
-		return false
-	default:
-		return true
-	}
-	if len(items) == 0 {
-		return true
-	}
-	for _, item := range items {
-		if path.Clean(item.Path) == file {
-			return true
 		}
 	}
 	return false
