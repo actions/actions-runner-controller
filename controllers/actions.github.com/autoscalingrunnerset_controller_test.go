@@ -972,6 +972,50 @@ var _ = Describe("Test AutoScalingRunnerSet controller", Ordered, func() {
 			).Should(Succeed(), "reconciliation must converge past the metadata block instead of looping on it")
 		})
 
+		It("does not replace the listener over foreign annotations and labels", func() {
+			key := client.ObjectKey{Name: scaleSetListenerName(autoscalingRunnerSet), Namespace: autoscalingRunnerSet.Namespace}
+			listener := new(v1alpha1.AutoscalingListener)
+			Eventually(
+				func() error { return k8sClient.Get(ctx, key, listener) },
+				autoscalingRunnerSetTestTimeout,
+				autoscalingRunnerSetTestInterval,
+			).Should(Succeed(), "listener should be created")
+			originalUID := listener.UID
+
+			foreign := listener.DeepCopy()
+			metav1.SetMetaDataAnnotation(&foreign.ObjectMeta, "thirdparty.example.com/injected", "keep-me")
+			metav1.SetMetaDataLabel(&foreign.ObjectMeta, "thirdparty.example.com/injected", "keep-me")
+			Expect(k8sClient.Patch(ctx, foreign, client.MergeFrom(listener))).To(Succeed(), "failed to inject foreign metadata on the listener")
+
+			Consistently(
+				func(g Gomega) {
+					current := new(v1alpha1.AutoscalingListener)
+					g.Expect(k8sClient.Get(ctx, key, current)).To(Succeed())
+					g.Expect(current.UID).To(Equal(originalUID), "listener must not be replaced")
+					g.Expect(current.DeletionTimestamp).To(BeNil(), "listener must not be deleted")
+					g.Expect(current.Labels).To(HaveKeyWithValue("thirdparty.example.com/injected", "keep-me"))
+					g.Expect(current.Annotations).To(HaveKeyWithValue("thirdparty.example.com/injected", "keep-me"))
+				},
+				3*time.Second,
+				autoscalingRunnerSetTestInterval,
+			).Should(Succeed())
+
+			// A desired label that changes still replaces the listener.
+			patched := autoscalingRunnerSet.DeepCopy()
+			patched.Labels["arc.test/listener-label"] = "added"
+			Expect(k8sClient.Patch(ctx, patched, client.MergeFrom(autoscalingRunnerSet))).To(Succeed())
+			Eventually(
+				func(g Gomega) {
+					current := new(v1alpha1.AutoscalingListener)
+					g.Expect(k8sClient.Get(ctx, key, current)).To(Succeed())
+					g.Expect(current.UID).NotTo(Equal(originalUID), "listener should be re-created to pick up the new label")
+					g.Expect(current.Labels).To(HaveKeyWithValue("arc.test/listener-label", "added"))
+				},
+				autoscalingRunnerSetTestTimeout,
+				autoscalingRunnerSetTestInterval,
+			).Should(Succeed())
+		})
+
 		It("updates EphemeralRunnerSet runner metadata when only EphemeralRunner metadata changes", func() {
 			runnerSet := new(v1alpha1.EphemeralRunnerSet)
 			Eventually(
