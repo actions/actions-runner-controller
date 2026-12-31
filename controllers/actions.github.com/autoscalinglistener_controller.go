@@ -534,6 +534,13 @@ func (r *AutoscalingListenerReconciler) Reconcile(ctx context.Context, req ctrl.
 			return ctrl.Result{}, err
 		}
 
+		// A pod that is already being deleted cannot be deleted again to recreate
+		// it or replace a dead listener, it has to finish terminating first.
+		if !listenerPod.DeletionTimestamp.IsZero() {
+			requeueAfter, err := r.releaseListenerPodOfLostNode(ctx, &listenerPod, log)
+			return ctrl.Result{RequeueAfter: requeueAfter}, err
+		}
+
 		shouldReCreate := listenerPodSpecRequiresRecreation(&listenerPod, desiredPod)
 		if shouldReCreate {
 			log.Info("Listener pod dependency changed, recreating listener pod")
@@ -562,10 +569,6 @@ func (r *AutoscalingListenerReconciler) Reconcile(ctx context.Context, req ctrl.
 			}
 
 			return ctrl.Result{}, r.deleteListenerPod(ctx, &autoscalingListener, &listenerPod, log)
-		}
-
-		if !listenerPod.DeletionTimestamp.IsZero() {
-			return ctrl.Result{}, nil
 		}
 
 		desiredLabels := r.filterAndMergeLabels(listenerPod.Labels, desiredPod.Labels)
@@ -654,6 +657,51 @@ func (r *AutoscalingListenerReconciler) deleteListenerPod(ctx context.Context, a
 	return nil
 }
 
+// podReasonDeletionByTaintManager is the reason of the DisruptionTarget
+// condition that taint eviction sets on a pod before deleting it from a node
+// with a NoExecute taint, such as node.kubernetes.io/unreachable.
+const podReasonDeletionByTaintManager = "DeletionByTaintManager"
+
+// releaseListenerPodOfLostNode force deletes a listener pod that taint eviction
+// deleted and that its node still holds past the deletion deadline, without the
+// listener reporting that it stopped. Only that node's kubelet could finish the
+// deletion, and on a lost node it never does, so the pod, whose name its
+// replacement reuses, would keep the scale set without a listener. Before the
+// deadline it reports how long to wait, as no more events come from a lost node.
+// A pod deleted for any other reason is left to its kubelet.
+//
+// A listener left running on a partitioned node may keep polling alongside its
+// replacement. Both scale to the assigned job count from the statistics the
+// Actions service reports, so their runner counts agree.
+func (r *AutoscalingListenerReconciler) releaseListenerPodOfLostNode(ctx context.Context, pod *corev1.Pod, log logr.Logger) (time.Duration, error) {
+	if !deletedByTaintManager(pod) {
+		return 0, nil
+	}
+	untilDeadline, terminating := untilPodDeletionDeadline(pod, listenerContainerStatus(pod))
+	if !terminating {
+		return 0, nil
+	}
+	if untilDeadline > 0 {
+		return untilDeadline, nil
+	}
+
+	log.Info("Listener pod is stuck terminating past its deletion deadline, force deleting it", "nodeName", pod.Spec.NodeName, "deletionTimestamp", pod.DeletionTimestamp)
+	uid := pod.UID
+	if err := r.Delete(ctx, pod, client.GracePeriodSeconds(0), client.Preconditions{UID: &uid}); err != nil && !kerrors.IsNotFound(err) && !kerrors.IsConflict(err) {
+		return 0, fmt.Errorf("failed to force delete listener pod: %w", err)
+	}
+	return 0, nil
+}
+
+func deletedByTaintManager(pod *corev1.Pod) bool {
+	for _, condition := range pod.Status.Conditions {
+		if condition.Type == corev1.DisruptionTarget {
+			return condition.Status == corev1.ConditionTrue && condition.Reason == podReasonDeletionByTaintManager
+		}
+	}
+	return false
+}
+
 // cleanupResources deletes everything the listener owns and reports whether
 // all of it is gone. When it is not, requeueAfter says how the caller should
 // wait for the rest.
@@ -662,9 +710,11 @@ func (r *AutoscalingListenerReconciler) deleteListenerPod(ctx context.Context, a
 // delete events wake the reconciler the moment they are gone, and waiting on
 // them needs no requeue at all. A timed requeue would only add reconciles
 // that find the pod still terminating. Secrets are not watched, so a secret
-// that a foreign finalizer holds is the one wait that needs a timed requeue.
+// that a foreign finalizer holds needs a timed requeue, and so does a pod held
+// on a lost node, which sends no events, until its deletion deadline.
 func (r *AutoscalingListenerReconciler) cleanupResources(ctx context.Context, autoscalingListener *v1alpha1.AutoscalingListener, logger logr.Logger) (done bool, requeueAfter time.Duration, err error) {
 	var waitingOnWatched, waitingOnSecret bool
+	var untilPodDeadline time.Duration
 
 	logger.Info("Cleaning up the listener pod")
 	listenerPod := new(corev1.Pod)
@@ -675,6 +725,11 @@ func (r *AutoscalingListenerReconciler) cleanupResources(ctx context.Context, au
 			logger.Info("Deleting the listener pod")
 			if err := r.Delete(ctx, listenerPod); client.IgnoreNotFound(err) != nil {
 				return false, 0, fmt.Errorf("failed to delete listener pod: %w", err)
+			}
+		} else {
+			untilPodDeadline, err = r.releaseListenerPodOfLostNode(ctx, listenerPod, logger)
+			if err != nil {
+				return false, 0, err
 			}
 		}
 		waitingOnWatched = true
@@ -776,10 +831,12 @@ func (r *AutoscalingListenerReconciler) cleanupResources(ctx context.Context, au
 	logger.Info("Listener service account is deleted")
 
 	switch {
+	case waitingOnSecret && untilPodDeadline > 0:
+		return false, min(listenerSecretFinalizerPollInterval, untilPodDeadline), nil
 	case waitingOnSecret:
 		return false, listenerSecretFinalizerPollInterval, nil
 	case waitingOnWatched:
-		return false, 0, nil
+		return false, untilPodDeadline, nil
 	default:
 		return true, 0, nil
 	}
