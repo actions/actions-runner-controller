@@ -675,9 +675,9 @@ func (r *EphemeralRunnerSetReconciler) authoritativeScaleUpCount(ctx context.Con
 }
 
 // recordUnaccountedRunnerDeletion protects the same desired-count snapshot when
-// the runner controller deletes a successful runner before the set controller
-// observes its terminal phase. Otherwise an older acknowledgement in that
-// snapshot could permit replaying demand for this unaccounted completion.
+// the runner controller removes a runner that had a job before the set
+// controller observes a terminal phase. Otherwise an older acknowledgement in
+// that snapshot could permit replaying demand for this unaccounted completion.
 func (r *EphemeralRunnerSetReconciler) recordUnaccountedRunnerDeletion(ctx context.Context, key types.NamespacedName, ownerUID types.UID, runnerName string) error {
 	if r.APIReader == nil {
 		return errors.New("APIReader is not configured, cannot record unaccounted runner deletion")
@@ -687,7 +687,7 @@ func (r *EphemeralRunnerSetReconciler) recordUnaccountedRunnerDeletion(ctx conte
 		if err := r.APIReader.Get(ctx, key, &latest); err != nil {
 			return client.IgnoreNotFound(err)
 		}
-		if latest.UID != ownerUID || latest.Spec.PatchID == 0 || slices.Contains(latest.Spec.CompletedRunnerNames, runnerName) {
+		if latest.UID != ownerUID || !latest.DeletionTimestamp.IsZero() || latest.Spec.PatchID == 0 || slices.Contains(latest.Spec.CompletedRunnerNames, runnerName) {
 			return nil
 		}
 		if latest.Status.FinishedRunnerCleanupPatchID == latest.Spec.PatchID {
