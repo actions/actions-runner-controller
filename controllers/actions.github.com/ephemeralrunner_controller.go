@@ -241,6 +241,18 @@ func (r *EphemeralRunnerReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			}
 		}
 
+		// A runner can lose its job without succeeding, when its container fails or
+		// it is deleted by hand. Both end here, and the set counts the runner until
+		// the finalizer goes, so guard before that. A successful runner was already
+		// guarded by markAsSucceeded or by the set. A runner on a lost node is
+		// replaced at once: the service released it only after ending its job.
+		if ephemeralRunner.HasJob() && ephemeralRunner.Status.Phase != v1alpha1.EphemeralRunnerPhaseSucceeded && stuckPod == nil {
+			if err := r.guardUnaccountedCompletion(ctx, &ephemeralRunner); err != nil {
+				log.Error(err, "Failed to guard the scale up of the ephemeral runner set")
+				return ctrl.Result{}, err
+			}
+		}
+
 		log.Info("Removing finalizer")
 		if controllerutil.RemoveFinalizer(runner.Mutate(), ephemeralRunnerFinalizerName) || deferredActionsFinalizer {
 			log.Info("Removed finalizer from ephemeral runner")
@@ -813,7 +825,31 @@ func (r *EphemeralRunnerReconciler) markAsOutdated(ctx context.Context, ephemera
 	return nil
 }
 
+// guardUnaccountedCompletion keeps the owning set from replacing the runner to
+// satisfy a desired count that still includes its job. It does nothing once the
+// listener has accounted for the completion. It reads the set without the cache
+// and writes under an optimistic lock, so a concurrent listener update is not
+// missed.
+func (r *EphemeralRunnerReconciler) guardUnaccountedCompletion(ctx context.Context, ephemeralRunner *v1alpha1.EphemeralRunner) error {
+	owner := metav1.GetControllerOf(ephemeralRunner)
+	if owner == nil || owner.Kind != "EphemeralRunnerSet" || owner.APIVersion != v1alpha1.GroupVersion.String() {
+		return nil
+	}
+	setController := EphemeralRunnerSetReconciler{Client: r.Client, APIReader: r.APIReader}
+	key := types.NamespacedName{Namespace: ephemeralRunner.Namespace, Name: owner.Name}
+	if err := setController.recordUnaccountedRunnerDeletion(ctx, key, owner.UID, ephemeralRunner.Name); err != nil {
+		return fmt.Errorf("failed to guard unaccounted runner completion: %w", err)
+	}
+	return nil
+}
+
 func (r *EphemeralRunnerReconciler) markAsSucceeded(ctx context.Context, ephemeralRunner *v1alpha1.EphemeralRunner, pod *corev1.Pod, log logr.Logger) error {
+	// Every caller deletes the runner next, so the set may never observe
+	// Succeeded. Preserve its stale-demand guard before either transition.
+	if err := r.guardUnaccountedCompletion(ctx, ephemeralRunner); err != nil {
+		return err
+	}
+
 	log.Info("Updating ephemeral runner status to Succeeded")
 
 	original := ephemeralRunner.DeepCopy()
