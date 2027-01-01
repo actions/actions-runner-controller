@@ -38,6 +38,9 @@ type Config struct {
 const (
 	defaultQPS   = 50
 	defaultBurst = 100
+
+	// MaxRunners defaults to math.MaxInt32, so it can't bound the history alone.
+	maxCompletedRunnerNames = 500
 )
 
 // The Scaler's role is to process the messages it receives from the listener.
@@ -260,10 +263,9 @@ func (w *Scaler) patchJobStarted(ctx context.Context, jobInfo *scaleset.JobStart
 func (w *Scaler) HandleJobCompleted(ctx context.Context, msg *scaleset.JobCompleted) error {
 	w.dirty = true
 	if msg.RunnerName != "" && w.config.MaxRunners > 0 && !slices.Contains(w.completedRunnerNames, msg.RunnerName) {
-		// Keep recent completions across publications: runner termination can lag
-		// the completion event. Bound the history by the pool size; eviction only
-		// loses the optimization and falls back to the existing stale-demand guard.
-		if len(w.completedRunnerNames) >= w.config.MaxRunners {
+		// Keep recent completions, since runner termination can lag the event.
+		// Evicting one only falls back to the existing stale-demand guard.
+		if len(w.completedRunnerNames) >= min(w.config.MaxRunners, maxCompletedRunnerNames) {
 			w.completedRunnerNames = append(w.completedRunnerNames[:0], w.completedRunnerNames[1:]...)
 		}
 		w.completedRunnerNames = append(w.completedRunnerNames, msg.RunnerName)

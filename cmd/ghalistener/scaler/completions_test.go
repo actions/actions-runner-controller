@@ -3,6 +3,8 @@ package scaler
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -53,4 +55,17 @@ func TestCompletionAcknowledgementsPublishedWithDemand(t *testing.T) {
 	_, err = restarted.HandleDesiredRunnerCount(ctx, 0)
 	require.NoError(t, err)
 	require.Empty(t, published.Spec.CompletedRunnerNames)
+}
+
+// Without maxRunners the listener runs with math.MaxInt32, which must not let
+// the history grow with every job it has ever seen.
+func TestCompletionHistoryIsCappedWithoutMaxRunners(t *testing.T) {
+	scaler := &Scaler{config: Config{MaxRunners: math.MaxInt32}, logger: discardLogger}
+	const completions = maxCompletedRunnerNames + 10
+	for i := range completions {
+		require.NoError(t, scaler.HandleJobCompleted(t.Context(), &scaleset.JobCompleted{RunnerName: fmt.Sprintf("runner-%d", i)}))
+	}
+	require.Len(t, scaler.completedRunnerNames, maxCompletedRunnerNames)
+	require.Equal(t, "runner-10", scaler.completedRunnerNames[0], "the oldest names are evicted first")
+	require.Equal(t, fmt.Sprintf("runner-%d", completions-1), scaler.completedRunnerNames[maxCompletedRunnerNames-1])
 }
