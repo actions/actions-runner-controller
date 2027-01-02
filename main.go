@@ -252,6 +252,7 @@ func main() {
 		Cache: cache.Options{
 			SyncPeriod:        &syncPeriod,
 			DefaultNamespaces: defaultNamespaces,
+			DefaultTransform:  cache.TransformStripManagedFields(),
 		},
 		PprofBindAddress:       pprofAddr,
 		WebhookServer:          webhookServer,
