@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 
+	"github.com/actions/actions-runner-controller/vault/azurekeyvault"
 	corev1 "k8s.io/api/core/v1"
 )
 
@@ -13,6 +14,10 @@ type AppConfig struct {
 	AppID             string `json:"github_app_id"`
 	AppInstallationID int64  `json:"github_app_installation_id"`
 	AppPrivateKey     string `json:"github_app_private_key"`
+	// AppAzureKeyVaultKey is the identifier of an Azure Key Vault key
+	// (https://{vault}/keys/{name} or https://{vault}/keys/{name}/{version})
+	// that signs the app JWT in place of AppPrivateKey.
+	AppAzureKeyVaultKey string `json:"github_app_azure_key_vault_key,omitempty"`
 
 	Token string `json:"github_token"`
 }
@@ -28,12 +33,22 @@ func (c *AppConfig) tidy() *AppConfig {
 		AppID:             c.AppID,
 		AppInstallationID: c.AppInstallationID,
 		AppPrivateKey:     c.AppPrivateKey,
+
+		AppAzureKeyVaultKey: c.AppAzureKeyVaultKey,
 	}
 }
 
 func (c *AppConfig) Validate() error {
 	if c == nil {
 		return fmt.Errorf("missing app config")
+	}
+	if len(c.AppPrivateKey) > 0 && len(c.AppAzureKeyVaultKey) > 0 {
+		return fmt.Errorf("both github_app_private_key and github_app_azure_key_vault_key provided. should only provide one")
+	}
+	if len(c.AppAzureKeyVaultKey) > 0 {
+		if _, err := azurekeyvault.ParseKeyID(c.AppAzureKeyVaultKey); err != nil {
+			return fmt.Errorf("github_app_azure_key_vault_key %q is not an Azure Key Vault key identifier: %w", c.AppAzureKeyVaultKey, err)
+		}
 	}
 	hasToken := len(c.Token) > 0
 	hasGitHubAppAuth := c.hasGitHubAppAuth()
@@ -48,7 +63,7 @@ func (c *AppConfig) Validate() error {
 }
 
 func (c *AppConfig) hasGitHubAppAuth() bool {
-	return len(c.AppID) > 0 && c.AppInstallationID > 0 && len(c.AppPrivateKey) > 0
+	return len(c.AppID) > 0 && c.AppInstallationID > 0 && (len(c.AppPrivateKey) > 0 || len(c.AppAzureKeyVaultKey) > 0)
 }
 
 func FromSecret(secret *corev1.Secret) (*AppConfig, error) {
@@ -66,6 +81,8 @@ func FromSecret(secret *corev1.Secret) (*AppConfig, error) {
 		AppID:             string(secret.Data["github_app_id"]),
 		AppInstallationID: appInstallationID,
 		AppPrivateKey:     string(secret.Data["github_app_private_key"]),
+
+		AppAzureKeyVaultKey: string(secret.Data["github_app_azure_key_vault_key"]),
 	}
 
 	if err := cfg.Validate(); err != nil {
