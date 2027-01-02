@@ -31,6 +31,27 @@ func TestAppConfigValidate_invalid(t *testing.T) {
 			AppInstallationID: 1,
 			AppPrivateKey:     "",
 		},
+		"private key and azure key vault key": {
+			AppID:               "1",
+			AppInstallationID:   2,
+			AppPrivateKey:       "private key",
+			AppAzureKeyVaultKey: "https://my-vault.vault.azure.net/keys/github-app",
+		},
+		"token and azure key vault key": {
+			AppID:               "1",
+			AppInstallationID:   2,
+			AppAzureKeyVaultKey: "https://my-vault.vault.azure.net/keys/github-app",
+			Token:               "token",
+		},
+		"azure key vault key is a secret identifier": {
+			AppID:               "1",
+			AppInstallationID:   2,
+			AppAzureKeyVaultKey: "https://my-vault.vault.azure.net/secrets/github-app",
+		},
+		"azure key vault key without app id": {
+			AppInstallationID:   2,
+			AppAzureKeyVaultKey: "https://my-vault.vault.azure.net/keys/github-app",
+		},
 	}
 
 	for name, cfg := range tt {
@@ -50,6 +71,16 @@ func TestAppConfigValidate_valid(t *testing.T) {
 			AppID:             "1",
 			AppInstallationID: 2,
 			AppPrivateKey:     "private key",
+		},
+		"azure key vault key": {
+			AppID:               "1",
+			AppInstallationID:   2,
+			AppAzureKeyVaultKey: "https://my-vault.vault.azure.net/keys/github-app",
+		},
+		"azure key vault key version": {
+			AppID:               "1",
+			AppInstallationID:   2,
+			AppAzureKeyVaultKey: "https://my-vault.vault.azure.net/keys/github-app/0123456789abcdef0123456789abcdef",
 		},
 	}
 
@@ -149,4 +180,23 @@ func TestAppConfigFromString_valid(t *testing.T) {
 			assert.Equal(t, want, got)
 		})
 	}
+}
+
+func TestAppConfigFromSecret_azureKeyVaultKey(t *testing.T) {
+	const key = "https://my-vault.vault.azure.net/keys/github-app/0123456789abcdef0123456789abcdef"
+
+	appConfig, err := FromSecret(&corev1.Secret{Data: map[string][]byte{
+		"github_app_id":                  []byte("1"),
+		"github_app_installation_id":     []byte("2"),
+		"github_app_azure_key_vault_key": []byte(key),
+	}})
+	require.NoError(t, err)
+	assert.Equal(t, key, appConfig.AppAzureKeyVaultKey)
+	assert.Empty(t, appConfig.AppPrivateKey)
+
+	encoded, err := json.Marshal(appConfig)
+	require.NoError(t, err)
+	decoded, err := FromJSONString(string(encoded))
+	require.NoError(t, err)
+	assert.Equal(t, appConfig, decoded)
 }

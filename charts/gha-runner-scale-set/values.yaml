@@ -30,6 +30,16 @@ githubConfigSecret:
 #      .
 #      private key line N
 #
+## (Variation B, with the private key in Azure Key Vault) The private key of the GitHub App can stay
+## in Azure Key Vault as a key. The controller and the listener then ask the vault to sign, and never hold the private key.
+## Set github_app_azure_key_vault_key in place of github_app_private_key.
+## See docs/gha-runner-scale-set-controller/azure-key-vault-app-key.md
+# githubConfigSecret:
+#   github_app_id: ""
+#   github_app_installation_id: ""
+#   # https://{vault}/keys/{name} signs with the latest version, https://{vault}/keys/{name}/{version} with that version
+#   github_app_azure_key_vault_key: "https://my-vault.vault.azure.net/keys/github-app"
+#
 ## (Variation C) When using a pre-defined secret.
 ## The secret can be pulled either directly from Kubernetes, or from the vault, depending on configuration.
 ## Kubernetes secret in the same namespace that the gha-runner-scale-set is going to deploy.
@@ -42,6 +52,8 @@ githubConfigSecret:
 ##   > kubectl create secret generic pre-defined-secret --namespace=my_namespace --from-literal=github_token='ghp_your_pat'
 ##   For a pre-defined secret using GitHub App, the secret needs to be created like this:
 ##   > kubectl create secret generic pre-defined-secret --namespace=my_namespace --from-literal=github_app_id=123456 --from-literal=github_app_installation_id=654321 --from-literal=github_app_private_key='-----BEGIN CERTIFICATE-----*******'
+##   For a pre-defined secret using GitHub App with the private key in Azure Key Vault, the secret needs to be created like this:
+##   > kubectl create secret generic pre-defined-secret --namespace=my_namespace --from-literal=github_app_id=123456 --from-literal=github_app_installation_id=654321 --from-literal=github_app_azure_key_vault_key='https://my-vault.vault.azure.net/keys/github-app'
 
 ## proxy can be used to define proxy settings that will be used by the
 ## controller, the listener and the runner of this scale set.

@@ -13,6 +13,7 @@ import (
 	"github.com/actions/actions-runner-controller/apis/actions.github.com/v1alpha1/appconfig"
 	"github.com/actions/actions-runner-controller/build"
 	"github.com/actions/actions-runner-controller/github/actions"
+	"github.com/actions/actions-runner-controller/vault/azurekeyvault"
 	"github.com/actions/scaleset"
 	"github.com/google/uuid"
 )
@@ -124,10 +125,11 @@ func (o *ClientForOptions) identifier() (string, error) {
 		identifier += fmt.Sprintf(",token:%q,", o.AppConfig.Token)
 	} else {
 		identifier += fmt.Sprintf(
-			",appID:%q,installationID:%q,key:%q",
+			",appID:%q,installationID:%q,key:%q,azureKeyVaultKey:%q",
 			o.AppConfig.AppID,
 			strconv.FormatInt(o.AppConfig.AppInstallationID, 10),
 			o.AppConfig.AppPrivateKey,
+			o.AppConfig.AppAzureKeyVaultKey,
 		)
 	}
 
@@ -164,6 +166,26 @@ func (o *ClientForOptions) newClient(httpClient scaleset.HTTPClient) (*scaleset.
 		)
 		if err != nil {
 			return nil, fmt.Errorf("failed to instantiate client with personal access token auth: %w", err)
+		}
+		return c, nil
+	}
+
+	if o.AppConfig.AppAzureKeyVaultKey != "" {
+		provider, err := azurekeyvault.NewAppJWTProvider(o.AppConfig.AppID, o.AppConfig.AppAzureKeyVaultKey)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create Azure Key Vault JWT provider: %w", err)
+		}
+		c, err := scaleset.NewClientWithJWTProvider(
+			scaleset.ClientWithJWTProviderConfig{
+				GitHubConfigURL: o.GithubConfigURL,
+				InstallationID:  o.AppConfig.AppInstallationID,
+				SystemInfo:      systemInfo,
+			},
+			provider,
+			options...,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("failed to instantiate client with GitHub App auth signed by Azure Key Vault: %w", err)
 		}
 		return c, nil
 	}

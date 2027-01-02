@@ -88,6 +88,70 @@ func TestTemplateRenderedGitHubSecretWithGitHubApp(t *testing.T) {
 	assert.Equal(t, "private_key", string(githubSecret.Data["github_app_private_key"]))
 }
 
+func TestTemplateRenderedGitHubSecretWithGitHubAppAzureKeyVaultKey(t *testing.T) {
+	t.Parallel()
+
+	// Path to the helm chart we will test
+	helmChartPath, err := filepath.Abs("../../gha-runner-scale-set")
+	require.NoError(t, err)
+
+	releaseName := "test-runners"
+	namespaceName := "test-" + strings.ToLower(random.UniqueID())
+
+	options := &helm.Options{
+		Logger: logger.Discard,
+		SetValues: map[string]string{
+			"githubConfigUrl":                                   "https://github.com/actions",
+			"githubConfigSecret.github_app_id":                  "10",
+			"githubConfigSecret.github_app_installation_id":     "100",
+			"githubConfigSecret.github_app_azure_key_vault_key": "https://my-vault.vault.azure.net/keys/github-app",
+			"controllerServiceAccount.name":                     "arc",
+			"controllerServiceAccount.namespace":                "arc-system",
+		},
+		KubectlOptions: k8s.NewKubectlOptions("", "", namespaceName),
+	}
+
+	output := helm.RenderTemplateContext(t, t.Context(), options, helmChartPath, releaseName, []string{"templates/githubsecret.yaml"})
+
+	var githubSecret corev1.Secret
+	helm.UnmarshalK8SYaml(t, output, &githubSecret)
+
+	assert.Equal(t, "10", string(githubSecret.Data["github_app_id"]))
+	assert.Equal(t, "100", string(githubSecret.Data["github_app_installation_id"]))
+	assert.Equal(t, "https://my-vault.vault.azure.net/keys/github-app", string(githubSecret.Data["github_app_azure_key_vault_key"]))
+	assert.NotContains(t, githubSecret.Data, "github_app_private_key")
+}
+
+func TestTemplateRenderedGitHubSecretErrorWithPrivateKeyAndAzureKeyVaultKey(t *testing.T) {
+	t.Parallel()
+
+	// Path to the helm chart we will test
+	helmChartPath, err := filepath.Abs("../../gha-runner-scale-set")
+	require.NoError(t, err)
+
+	releaseName := "test-runners"
+	namespaceName := "test-" + strings.ToLower(random.UniqueID())
+
+	options := &helm.Options{
+		Logger: logger.Discard,
+		SetValues: map[string]string{
+			"githubConfigUrl":                                   "https://github.com/actions",
+			"githubConfigSecret.github_app_id":                  "10",
+			"githubConfigSecret.github_app_installation_id":     "100",
+			"githubConfigSecret.github_app_private_key":         "private_key",
+			"githubConfigSecret.github_app_azure_key_vault_key": "https://my-vault.vault.azure.net/keys/github-app",
+			"controllerServiceAccount.name":                     "arc",
+			"controllerServiceAccount.namespace":                "arc-system",
+		},
+		KubectlOptions: k8s.NewKubectlOptions("", "", namespaceName),
+	}
+
+	_, err = helm.RenderTemplateContextE(t, t.Context(), options, helmChartPath, releaseName, []string{"templates/githubsecret.yaml"})
+	require.Error(t, err)
+
+	assert.ErrorContains(t, err, "not both")
+}
+
 func TestTemplateRenderedGitHubSecretErrorWithMissingAuthInput(t *testing.T) {
 	t.Parallel()
 

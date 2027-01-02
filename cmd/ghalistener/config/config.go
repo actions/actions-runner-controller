@@ -183,8 +183,26 @@ func (c *Config) ActionsClient(logger *slog.Logger, clientOptions ...scaleset.HT
 	options = append(options, scaleset.WithHTTPClient(scaleset.NewHTTPClient(httpConfig)))
 
 	var client *scaleset.Client
-	switch c.Token {
-	case "":
+	switch {
+	case c.Token == "" && c.AppAzureKeyVaultKey != "":
+		provider, err := azurekeyvault.NewAppJWTProvider(c.AppID, c.AppAzureKeyVaultKey)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create Azure Key Vault JWT provider: %w", err)
+		}
+		c, err := scaleset.NewClientWithJWTProvider(
+			scaleset.ClientWithJWTProviderConfig{
+				GitHubConfigURL: c.ConfigureURL,
+				InstallationID:  c.AppInstallationID,
+				SystemInfo:      systemInfo,
+			},
+			provider,
+			options...,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("failed to instantiate client with GitHub App auth signed by Azure Key Vault: %w", err)
+		}
+		client = c
+	case c.Token == "":
 		c, err := scaleset.NewClientWithGitHubApp(
 			scaleset.ClientWithGitHubAppConfig{
 				GitHubConfigURL: c.ConfigureURL,
