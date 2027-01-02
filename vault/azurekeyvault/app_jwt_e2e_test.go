@@ -119,6 +119,30 @@ func TestControllerAuthenticatesWithAzureKeyVaultKey(t *testing.T) {
 	kv.requireOnlySigned(t, fakeKeyVersion)
 }
 
+func TestControllerSignsThroughTheScaleSetProxy(t *testing.T) {
+	kv := newFakeKeyVault(t)
+	github := newFakeGitHub(t)
+	proxy := newFakeProxy(t)
+	vaultHost := strings.TrimPrefix(kv.server.URL, "https://")
+
+	client, err := multiclient.NewScaleset().GetClientFor(t.Context(), &multiclient.ClientForOptions{
+		GithubConfigURL: github.configURL(),
+		AppConfig:       *appConfigWithoutPrivateKey(t, kv),
+		Namespace:       "namespace",
+		ProxyFunc:       proxy.through(vaultHost),
+		ProxyKey:        "proxy",
+	})
+	require.NoError(t, err)
+
+	_, err = client.GetRunnerGroupByName(t.Context(), "default")
+	require.NoError(t, err)
+
+	appJWTs := github.receivedAppJWTs()
+	require.Len(t, appJWTs, 1)
+	requireValidAppJWT(t, appJWTs[0], kv)
+	assert.Equal(t, []string{vaultHost}, proxy.tunnelled(), "the controller must reach the vault through the proxy of the scale set")
+}
+
 func TestListenerAuthenticatesWithAzureKeyVaultKey(t *testing.T) {
 	kv := newFakeKeyVault(t)
 	gh := newFakeGitHub(t)

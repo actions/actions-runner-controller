@@ -4,9 +4,11 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/actions/actions-runner-controller/vault/azurekeyvault"
 	"github.com/golang-jwt/jwt/v5"
@@ -74,6 +76,44 @@ func TestAppJWTProviderToken_reusesClient(t *testing.T) {
 	assert.EqualValues(t, 1, credentialRequests.Load()-before, "providers of one vault must share a client and its token cache")
 	// One request without a token draws the authentication challenge, then one request per signature.
 	assert.Len(t, kv.seen(), 4)
+}
+
+func TestAppJWTProviderToken_usesProxy(t *testing.T) {
+	kv := newFakeKeyVault(t)
+	proxy := newFakeProxy(t)
+	vaultHost := strings.TrimPrefix(kv.server.URL, "https://")
+
+	provider, err := azurekeyvault.NewAppJWTProvider(testClientID, kv.keyID(fakeKeyVersion))
+	require.NoError(t, err)
+	provider.Proxy = proxy.through(vaultHost)
+	provider.ProxyKey = "proxy"
+
+	token, err := provider.Token(t.Context())
+	require.NoError(t, err)
+
+	requireValidAppJWT(t, token, kv)
+	assert.Equal(t, []string{vaultHost}, proxy.tunnelled(), "requests to the vault must go through the configured proxy")
+}
+
+func TestAppJWTProviderToken_clientPerProxy(t *testing.T) {
+	kv := newFakeKeyVault(t)
+	proxy := newFakeProxy(t)
+	vaultHost := strings.TrimPrefix(kv.server.URL, "https://")
+
+	direct, err := azurekeyvault.NewAppJWTProvider(testClientID, kv.keyID(fakeKeyVersion))
+	require.NoError(t, err)
+	_, err = direct.Token(t.Context())
+	require.NoError(t, err)
+	require.Empty(t, proxy.tunnelled())
+
+	proxied, err := azurekeyvault.NewAppJWTProvider(testClientID, kv.keyID(fakeKeyVersion))
+	require.NoError(t, err)
+	proxied.Proxy = proxy.through(vaultHost)
+	proxied.ProxyKey = "proxy"
+	_, err = proxied.Token(t.Context())
+	require.NoError(t, err)
+
+	assert.NotEmpty(t, proxy.tunnelled(), "a provider with another proxy must not reuse the client of the first one")
 }
 
 func TestAppJWTProviderToken_retriesThrottledSign(t *testing.T) {
@@ -229,7 +269,7 @@ func TestNewWorkloadCredential(t *testing.T) {
 		t.Setenv("AZURE_CLIENT_ID", "00000000-0000-0000-0000-000000000001")
 		t.Setenv("AZURE_TENANT_ID", "00000000-0000-0000-0000-000000000002")
 
-		credential, err := azurekeyvault.NewWorkloadCredential()
+		credential, err := azurekeyvault.NewWorkloadCredential(policy.ClientOptions{})
 		require.NoError(t, err)
 		assert.IsType(t, &azidentity.WorkloadIdentityCredential{}, credential)
 	})
@@ -238,7 +278,7 @@ func TestNewWorkloadCredential(t *testing.T) {
 		t.Setenv("AZURE_FEDERATED_TOKEN_FILE", "")
 		t.Setenv("AZURE_CLIENT_ID", "00000000-0000-0000-0000-000000000001")
 
-		credential, err := azurekeyvault.NewWorkloadCredential()
+		credential, err := azurekeyvault.NewWorkloadCredential(policy.ClientOptions{})
 		require.NoError(t, err)
 		assert.IsType(t, &azidentity.ManagedIdentityCredential{}, credential)
 	})

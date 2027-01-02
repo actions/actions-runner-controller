@@ -8,8 +8,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -54,9 +57,10 @@ func newFakeKeyVault(t *testing.T) *fakeKeyVault {
 	kv.server = httptest.NewTLSServer(http.HandlerFunc(kv.handle))
 	t.Cleanup(kv.server.Close)
 
-	azurekeyvault.UseKeyVaultClient(t, fakeCredential{}, &azkeys.ClientOptions{
+	transport, ok := kv.server.Client().Transport.(*http.Transport)
+	require.True(t, ok)
+	azurekeyvault.UseKeyVaultClient(t, fakeCredential{}, transport, azkeys.ClientOptions{
 		ClientOptions: azcore.ClientOptions{
-			Transport: kv.server.Client(),
 			Retry: policy.RetryOptions{
 				RetryDelay:    time.Millisecond,
 				MaxRetryDelay: time.Millisecond,
@@ -185,4 +189,73 @@ type fakeCredential struct{}
 func (fakeCredential) GetToken(context.Context, policy.TokenRequestOptions) (azcore.AccessToken, error) {
 	credentialRequests.Add(1)
 	return azcore.AccessToken{Token: fakeToken, ExpiresOn: time.Now().Add(time.Hour)}, nil
+}
+
+// fakeProxy is an HTTP proxy that tunnels CONNECT requests and records their targets.
+type fakeProxy struct {
+	server *httptest.Server
+
+	mu       sync.Mutex
+	connects []string
+}
+
+func newFakeProxy(t *testing.T) *fakeProxy {
+	t.Helper()
+
+	proxy := &fakeProxy{}
+	proxy.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			http.Error(w, "the fake proxy only tunnels", http.StatusMethodNotAllowed)
+			return
+		}
+		proxy.mu.Lock()
+		proxy.connects = append(proxy.connects, r.Host)
+		proxy.mu.Unlock()
+
+		upstream, err := net.Dial("tcp", r.Host)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer upstream.Close()
+
+		hijacker, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "cannot hijack", http.StatusInternalServerError)
+			return
+		}
+		client, _, err := hijacker.Hijack()
+		if err != nil {
+			return
+		}
+		defer client.Close()
+
+		if _, err := client.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n")); err != nil {
+			return
+		}
+		done := make(chan struct{}, 2)
+		go func() { _, _ = io.Copy(upstream, client); done <- struct{}{} }()
+		go func() { _, _ = io.Copy(client, upstream); done <- struct{}{} }()
+		<-done
+	}))
+	t.Cleanup(proxy.server.Close)
+	return proxy
+}
+
+// through returns a proxy function that sends requests for the given host
+// through the fake proxy and everything else directly.
+func (p *fakeProxy) through(host string) func(*http.Request) (*url.URL, error) {
+	return func(r *http.Request) (*url.URL, error) {
+		if r.URL.Host != host {
+			return nil, nil
+		}
+		return url.Parse(p.server.URL)
+	}
+}
+
+// tunnelled returns the targets of the tunnels the proxy opened.
+func (p *fakeProxy) tunnelled() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.connects...)
 }

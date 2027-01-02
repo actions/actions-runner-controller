@@ -5,11 +5,14 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
 	"os"
 	"sync"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azkeys"
 	"github.com/actions/scaleset"
@@ -21,14 +24,34 @@ type keySigner interface {
 	Sign(ctx context.Context, name string, version string, parameters azkeys.SignParameters, options *azkeys.SignOptions) (azkeys.SignResponse, error)
 }
 
+// ProxyFunc selects the proxy for a request. A nil ProxyFunc uses the proxy
+// settings of the environment.
+type ProxyFunc func(*http.Request) (*url.URL, error)
+
+// These are variables so tests can point the client at a fake Key Vault.
+var (
+	newCredential    = newWorkloadCredential
+	newHTTPTransport = func() *http.Transport { return http.DefaultTransport.(*http.Transport).Clone() }
+	keyClientOptions = func() azkeys.ClientOptions { return azkeys.ClientOptions{} }
+)
+
 // newKeySigner creates the client that signs with keys of one vault.
 // It authenticates as the identity of the workload, never with a stored secret.
-var newKeySigner = func(vaultURL string) (keySigner, error) {
-	credential, err := newWorkloadCredential()
+// Requests to the vault and to the token endpoint go through the given proxy.
+func newKeySigner(vaultURL string, proxy ProxyFunc) (keySigner, error) {
+	transport := newHTTPTransport()
+	if proxy != nil {
+		transport.Proxy = proxy
+	}
+
+	options := keyClientOptions()
+	options.Transport = &http.Client{Transport: transport}
+
+	credential, err := newCredential(options.ClientOptions)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create Azure credential: %w", err)
 	}
-	client, err := azkeys.NewClient(vaultURL, credential, nil)
+	client, err := azkeys.NewClient(vaultURL, credential, &options)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create Azure Key Vault keys client: %w", err)
 	}
@@ -38,38 +61,46 @@ var newKeySigner = func(vaultURL string) (keySigner, error) {
 // newWorkloadCredential uses workload identity when the pod has a federated
 // token, and a managed identity otherwise. AZURE_CLIENT_ID selects a
 // user-assigned managed identity.
-func newWorkloadCredential() (azcore.TokenCredential, error) {
+func newWorkloadCredential(clientOptions policy.ClientOptions) (azcore.TokenCredential, error) {
 	if os.Getenv("AZURE_FEDERATED_TOKEN_FILE") != "" {
-		return azidentity.NewWorkloadIdentityCredential(nil)
+		return azidentity.NewWorkloadIdentityCredential(&azidentity.WorkloadIdentityCredentialOptions{
+			ClientOptions: clientOptions,
+		})
 	}
 
-	var options *azidentity.ManagedIdentityCredentialOptions
+	options := &azidentity.ManagedIdentityCredentialOptions{ClientOptions: clientOptions}
 	if clientID := os.Getenv("AZURE_CLIENT_ID"); clientID != "" {
-		options = &azidentity.ManagedIdentityCredentialOptions{ID: azidentity.ClientID(clientID)}
+		options.ID = azidentity.ClientID(clientID)
 	}
 	return azidentity.NewManagedIdentityCredential(options)
 }
 
+type keySignerKey struct {
+	vaultURL string
+	proxyKey string
+}
+
 var (
 	keySignersMu sync.Mutex
-	keySigners   = map[string]keySigner{}
+	keySigners   = map[keySignerKey]keySigner{}
 )
 
-// One client per vault for the process: the clients of the Actions service are
-// rebuilt whenever their configuration changes, and each Key Vault client
-// keeps its own token cache.
-func keySignerFor(vaultURL string) (keySigner, error) {
+// One client per vault and proxy configuration for the process: the clients of
+// the Actions service are rebuilt whenever their configuration changes, and
+// each Key Vault client keeps its own token cache.
+func keySignerFor(vaultURL string, proxy ProxyFunc, proxyKey string) (keySigner, error) {
 	keySignersMu.Lock()
 	defer keySignersMu.Unlock()
 
-	if signer, ok := keySigners[vaultURL]; ok {
+	key := keySignerKey{vaultURL: vaultURL, proxyKey: proxyKey}
+	if signer, ok := keySigners[key]; ok {
 		return signer, nil
 	}
-	signer, err := newKeySigner(vaultURL)
+	signer, err := newKeySigner(vaultURL, proxy)
 	if err != nil {
 		return nil, err
 	}
-	keySigners[vaultURL] = signer
+	keySigners[key] = signer
 	return signer, nil
 }
 
@@ -85,6 +116,12 @@ type AppJWTProvider struct {
 	ClientID string
 	// KeyID is the RSA key that holds the private key of the GitHub App.
 	KeyID KeyID
+	// Proxy is the proxy for requests to Azure. When nil, the proxy settings of
+	// the environment apply.
+	Proxy ProxyFunc
+	// ProxyKey describes the settings behind Proxy, which cannot be compared.
+	// Providers with the same vault and ProxyKey share a client.
+	ProxyKey string
 }
 
 var _ scaleset.JWTProvider = (*AppJWTProvider)(nil)
@@ -103,7 +140,7 @@ func NewAppJWTProvider(clientID, keyID string) (*AppJWTProvider, error) {
 
 // Token creates a JWT for GitHub App authentication, signed by Azure Key Vault.
 func (p *AppJWTProvider) Token(ctx context.Context) (string, error) {
-	signer, err := keySignerFor(p.KeyID.VaultURL)
+	signer, err := keySignerFor(p.KeyID.VaultURL, p.Proxy, p.ProxyKey)
 	if err != nil {
 		return "", err
 	}

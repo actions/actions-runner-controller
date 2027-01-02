@@ -22,11 +22,18 @@ az keyvault key import \
 
 ## 2. Allow the controller and the listener to sign
 
-Both the controller pod and every listener pod sign JWTs, so both need an Azure identity with the data action `Microsoft.KeyVault/vaults/keys/sign/action` on the key. No other action is used.
+Both the controller pod and every listener pod sign JWTs, so both need an Azure identity that is allowed to sign with the key. No other operation is used, and no access to secrets is needed.
 
-- The built-in role `Key Vault Crypto User` contains it, together with other key operations.
-- A custom role with only `Microsoft.KeyVault/vaults/keys/sign/action` is enough.
-- No access to secrets is needed.
+The permission depends on where the key is:
+
+| | Azure Key Vault | Managed HSM |
+|---|---|---|
+| Access control | Azure RBAC | Managed HSM local RBAC |
+| Data action | `Microsoft.KeyVault/vaults/keys/sign/action` | `Microsoft.KeyVault/managedHsm/keys/sign/action` |
+| Built-in role that contains it | `Key Vault Crypto User` | `Managed HSM Crypto User` |
+
+- Both built-in roles also allow other key operations. A custom role with only the sign action is enough.
+- A Key Vault role does not apply to a Managed HSM. Assign the Managed HSM role with `az keyvault role assignment create --hsm-name <hsm> --scope /keys/<name> ...`.
 
 The identity comes from the environment of the pod:
 
@@ -69,6 +76,10 @@ The value is the identifier of the key:
 - `https://{vault}/keys/{name}/{version}` signs with that version.
 
 The same key works in a pre-defined Kubernetes secret, and in the app configuration stored in a vault when `vaultConfig` is used.
+
+## Proxy
+
+Requests to the vault and to the Microsoft Entra token endpoint use the `proxy` of the runner scale set, like requests to GitHub. Without one, the proxy environment variables of the pod apply.
 
 ## Rotating the key
 

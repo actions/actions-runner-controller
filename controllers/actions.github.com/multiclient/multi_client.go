@@ -175,6 +175,9 @@ func (o *ClientForOptions) newClient(httpClient scaleset.HTTPClient) (*scaleset.
 		if err != nil {
 			return nil, fmt.Errorf("failed to create Azure Key Vault JWT provider: %w", err)
 		}
+		// The vault is reached the same way as GitHub: through the proxy of the scale set.
+		provider.Proxy = o.ProxyFunc
+		provider.ProxyKey = o.ProxyKey
 		c, err := scaleset.NewClientWithJWTProvider(
 			scaleset.ClientWithJWTProviderConfig{
 				GitHubConfigURL: o.GithubConfigURL,
